@@ -1,12 +1,25 @@
 # Stratus
 
-> Project Status: Early alpha. Things are being tested internally. If you have a use case that you want to validate against, feel free to open a *Discussion on GitHub*.
+> Project Status: Early alpha, being rewritten. The code in this repository is a prototype HTTP file server; the rewrite and its order are tracked in the [roadmap (#15)](https://github.com/justin13888/Stratus/issues/15).
 
 Stratus converts your filesystem into your own cloud
 
 ## Motivation
 
 Stratus came from the need to access and share files on my personal servers without the hassle of copying over the internet with existing protocols like SMB and SFTP, which lose throughput over high-latency and lossy connections. Other self-hosted cloud storage solutions are great for those who have everything in a single cloud platform but not for those who just want to access their files in a filesystem. Stratus provides a fast, reliable method to access your files remotely with minimal setup.
+
+## Direction
+
+Stratus is becoming a self-hosted replacement for Samba:
+
+- **The filesystem is the source of truth.** Stratus adopts existing folders in place; every file stays in its real folder under its real name. A database holds only access state: identity, grants, locks, trash and encryption key envelopes.
+- **Stratus owns the volumes.** It normalizes ownership and permissions on the volumes it manages and is their only writer.
+- **Runs on Kubernetes** as a single replica, with volumes declared in the server config and HTTP/2 over TLS.
+- **Native desktop access** through virtual drives on Linux and macOS, with coarse shared-read and exclusive-write locks enforced by the server.
+- **Plaintext or end-to-end encrypted shares**, chosen per share.
+- **OpenID Connect** for identity.
+
+The sections below describe the current prototype.
 
 ## Features
 
