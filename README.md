@@ -10,12 +10,12 @@ Stratus came from the need to access and share files on my personal servers with
 
 ## Features
 
-- Serve and share files from any filesystem or object storage backend (quick)
+- Serve and share files from local POSIX filesystems
 
 ### HTTP Server
 
 - High-performance HTTP/2 with TLS
-- HTTP Authentication (Basic, Bearer, Mutual TLS)
+- HTTP Authentication (Basic, Mutual TLS)
 - Configurable compression, CORS, and security settings
 - Directory browsing with caching
 - Range request support for streaming and partial downloads
@@ -28,15 +28,16 @@ Stratus came from the need to access and share files on my personal servers with
 
 ## Compatibility
 
-Stratus is explicitly designed and tested for GNU/Linux distributions with POSIX-compliant filesystems. It is optimized with Linux-specific APIs such as io_uring. It is typical that servers are running Linux-based OSes anyways. (While code may compile to other targets, you are on your own there.)
+Stratus is explicitly designed and tested for GNU/Linux distributions with POSIX-compliant filesystems. It is typical that servers are running Linux-based OSes anyways. (While code may compile to other targets, you are on your own there.)
 
 ## Development
 
-This is a Rust workspace containing three crates:
+This is a Rust workspace containing four crates:
 
 - `stratus` - The main HTTP server
 - `stratus-auth` - Shared authentication library (password hashing/verification)
 - `stratus-hashgen` - CLI tool for generating password hashes
+- `stratus-certgen` - CLI tool for generating a CA and client certificates for mutual TLS
 
 Prerequisites:
 
@@ -119,7 +120,7 @@ port = 9090
 
 ## Authentication
 
-Stratus supports HTTP Basic Authentication with argon2id password hashing. It also supports auth methods like JWT/Bearer tokens with OpenID Connect.
+Stratus supports HTTP Basic Authentication with argon2id password hashing, and mutual TLS. OpenID Connect is not implemented yet ([#5](https://github.com/justin13888/Stratus/issues/5)).
 
 Generate password hashes with the `stratus-hashgen` CLI tool:
 
