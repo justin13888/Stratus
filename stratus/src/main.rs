@@ -275,7 +275,6 @@ fn exit_code(success: bool) -> ExitCode {
     }
 }
 
-/// Serve the shares `config` declares until a shutdown signal.
 /// Finish or discard every write journal a previous run left in `dirs`
 /// (`vfs::journal::recover`). Fails, so the server does not start, where a
 /// committed write could not be finished: its file may hold part of it.
@@ -313,6 +312,7 @@ fn open_for_recovery(root: &Path, names: &[Vec<u8>]) -> std::io::Result<std::fs:
     }
 }
 
+/// Serve the shares `config` declares until a shutdown signal.
 async fn run_server(config: ServerConfig) -> Result<()> {
     let shares = config.resolve_shares();
 
