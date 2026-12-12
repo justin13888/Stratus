@@ -191,6 +191,10 @@ pub struct NetworkConfig {
     /// Largest range one write may carry (bytes). Larger files are written
     /// as several ranges. A range streams to its write journal as it
     /// arrives, so this bounds how long one request takes, not memory.
+    ///
+    /// A range must arrive within `request_timeout`, so the two go together:
+    /// the defaults, 8 MiB in 30 seconds, need about 280 KB/s. Raise this
+    /// only with the timeout, or with links fast enough to carry it.
     #[serde(default = "default_max_request_size")]
     pub max_request_size: u64,
 
@@ -436,7 +440,7 @@ fn default_request_timeout() -> u64 {
 }
 
 fn default_max_request_size() -> u64 {
-    100 * 1024 * 1024 // 100MB
+    8 * 1024 * 1024 // 8 MiB
 }
 
 fn default_tcp_keepalive_interval() -> u64 {
