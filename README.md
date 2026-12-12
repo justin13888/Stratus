@@ -30,7 +30,7 @@ The sections below describe the current prototype.
 - HTTP/2 over TLS only, built on [kynos](https://github.com/getkono/kynos); certificates reload when their files change
 - A JSON API described by an OpenAPI 3.1 document, checked in as [`openapi.json`](openapi.json)
 - Sign-in through an OpenID Connect provider, with Stratus-issued sessions bound to each device
-- JSON directory listings, uploads, and deletes
+- JSON directory listings and deletes, and ranged writes under a lease that resume after a dropped connection and commit explicitly
 - Range and conditional requests for streaming and partial downloads
 - Compression, security headers, request timeouts, and per-client rate limiting
 - Built-in Prometheus metrics for monitoring and observability
