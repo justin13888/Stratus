@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::thread::JoinHandle;
 
 use thiserror::Error;
 use tracing::{error, info, warn};
@@ -102,9 +103,10 @@ pub fn run(volumes: &BTreeMap<String, VolumeConfig>) -> bool {
 /// Each scan runs on its own detached OS thread rather than tokio's blocking
 /// pool: dropping the runtime waits for every blocking task with no timeout,
 /// so a scan of a large volume there would hold the process past its
-/// shutdown drain. Nothing waits for these threads; they end with the
-/// process.
-pub fn at_startup(volumes: &BTreeMap<String, VolumeConfig>) {
+/// shutdown drain. The server drops the returned handles, detaching the
+/// threads, which end with the process; a test joins them.
+pub fn at_startup(volumes: &BTreeMap<String, VolumeConfig>) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::new();
     for (name, volume) in volumes {
         let spawned = std::thread::Builder::new()
             .name(format!("reconcile-{name}"))
@@ -113,13 +115,15 @@ pub fn at_startup(volumes: &BTreeMap<String, VolumeConfig>) {
                 let root = volume.path.clone();
                 move || reconcile_and_log(&name, &root)
             });
-        if let Err(e) = spawned {
-            warn!(
+        match spawned {
+            Ok(handle) => handles.push(handle),
+            Err(e) => warn!(
                 "Volume '{}': could not start the reconcile scan: {}",
                 name, e
-            );
+            ),
         }
     }
+    handles
 }
 
 /// Reconcile the volume `name` at `root`, or only scan it if it is not
@@ -174,7 +178,126 @@ mod tests {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
     use crate::adopt::{DIR_MODE, FILE_MODE, adopt};
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// Two volumes: `adopted`, adopted then drifted (a file at 0666 and a
+    /// symlink), and `fresh`, never adopted, with a file at 0666.
+    fn adopted_and_fresh() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let adopted = dir.path().join("adopted");
+        let fresh = dir.path().join("fresh");
+        for root in [&adopted, &fresh] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("a"), b"x").unwrap();
+        }
+        adopt(&adopted, Owner::service(), false).unwrap();
+        for root in [&adopted, &fresh] {
+            fs::set_permissions(root.join("a"), Permissions::from_mode(0o666)).unwrap();
+        }
+        std::os::unix::fs::symlink("a", adopted.join("link")).unwrap();
+        (dir, adopted, fresh)
+    }
+
+    /// Everything a tracing subscriber writes, for a test to read.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `reconcile_and_log` logs for the volume at `root`.
+    fn logged(root: &Path) -> String {
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer({
+                let logs = logs.clone();
+                move || logs.clone()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || reconcile_and_log("vol", root));
+        String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// At startup an adopted volume that drifted is repaired, and one not
+    /// adopted is only scanned: nothing in it changes.
+    #[test]
+    fn startup_repairs_an_adopted_volume_and_only_scans_one_not_adopted() {
+        let (_dir, adopted, fresh) = adopted_and_fresh();
+        let volumes = BTreeMap::from([
+            (
+                "adopted".to_string(),
+                VolumeConfig {
+                    path: adopted.clone(),
+                },
+            ),
+            (
+                "fresh".to_string(),
+                VolumeConfig {
+                    path: fresh.clone(),
+                },
+            ),
+        ]);
+
+        let handles = at_startup(&volumes);
+        assert_eq!(handles.len(), 2);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(mode_of(&adopted.join("a")), FILE_MODE);
+        assert!(fs::symlink_metadata(adopted.join("link")).is_ok());
+        assert_eq!(mode_of(&fresh.join("a")), 0o666);
+        assert!(!is_adopted(&fresh));
+    }
+
+    /// The startup scan logs drift on an adopted volume as errors, and the
+    /// findings on one not adopted as warnings with a pointer to adoption.
+    #[test]
+    fn startup_logs_what_it_finds() {
+        let (_dir, adopted, fresh) = adopted_and_fresh();
+
+        let logs = logged(&adopted);
+        for line in [
+            "ERROR",
+            "Volume 'vol': drift repaired: \"a\": mode 0666, not 0640",
+            "Volume 'vol': drift left for the operator: \"link\": a symlink",
+            "Volume 'vol': reconcile scan done: drift found",
+        ] {
+            assert!(logs.contains(line), "{line}\n{logs}");
+        }
+        // The mode was repaired; once the operator removes the symlink there
+        // is no drift.
+        fs::remove_file(adopted.join("link")).unwrap();
+        let logs = logged(&adopted);
+        assert!(logs.contains("reconcile scan done: no drift"), "{logs}");
+        assert!(!logs.contains("ERROR"), "{logs}");
+
+        let logs = logged(&fresh);
+        for line in [
+            "WARN",
+            "Volume 'vol': the volume is not adopted",
+            "Volume 'vol': fix: \"a\": mode 0666, not 0640",
+        ] {
+            assert!(logs.contains(line), "{line}\n{logs}");
+        }
+        assert!(!logs.contains("ERROR"), "{logs}");
+        assert_eq!(mode_of(&fresh.join("a")), 0o666);
+    }
 
     #[test]
     fn an_unadopted_volume_is_not_reconciled() {

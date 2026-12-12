@@ -273,7 +273,8 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     for (name, share) in &shares {
         info!("Share '{}': {:?}", name, share.path);
     }
-    adopt::reconcile::at_startup(&volumes);
+    // Detached: serving never waits for the scans.
+    drop(adopt::reconcile::at_startup(&volumes));
 
     let middleware_config = middleware::MiddlewareConfig::from_app_config(
         &security_config,
