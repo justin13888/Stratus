@@ -13,6 +13,7 @@ use std::path::{Path as FsPath, PathBuf};
 
 use kynos::extract::body::binary::Binary;
 use kynos::http::media::OctetStream;
+use kynos::middleware::{Continued, Interceptor, Next};
 use kynos::prelude::*;
 use kynos::response::range::served::{Conditions, Delivery};
 use tracing::{debug, info, warn};
@@ -57,6 +58,41 @@ pub enum Uploaded {
     /// An existing file was replaced.
     #[reply(status = 204, description = "the file was replaced")]
     Replaced,
+}
+
+/// The refusal of a write from a caller who has not signed in.
+#[derive(Debug, thiserror::Error, ApiError)]
+#[error("writing to a share needs a signed-in caller")]
+#[problem(status = 403, title = "Sign-in required")]
+pub struct SignInRequired;
+
+/// Refuses an anonymous write before its body is read.
+///
+/// No access list grants an anonymous caller a write, so the handler would
+/// refuse it anyway, but only after buffering up to
+/// `network.max_request_size` of body.
+pub struct RequireCaller;
+
+impl Interceptor<crate::App> for RequireCaller {
+    type Reads = ();
+    type Adds = ();
+    type Short = SignInRequired;
+
+    const READS_BODY: bool = false;
+
+    async fn intercept(
+        &self,
+        request: kynos::http::Request,
+        reads: (),
+        context: &crate::App,
+        next: Next<'_, crate::App>,
+    ) -> Result<Continued<()>, SignInRequired> {
+        let () = reads;
+        if context.identity.caller().is_none() {
+            return Err(SignInRequired);
+        }
+        Ok(next.run(request).await)
+    }
 }
 
 /// Lists the root directory of a share.
@@ -693,6 +729,34 @@ mod tests {
         assert!(!dir.path().join("new.txt").exists());
         assert!(dir.path().join("keep.txt").exists());
         client.assert_conformance();
+    }
+
+    /// An anonymous upload is refused from its head: a body that never
+    /// arrives is not waited for.
+    #[tokio::test]
+    async fn test_anonymous_upload_is_refused_before_its_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = anonymous(one_share(
+            "pub",
+            ShareConfigBuilder::new(dir.path())
+                .guest_ok(true)
+                .read_only(false)
+                .build(),
+        ));
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client
+                .put("/shares/pub/entries/new.txt")
+                .stalled_body("application/octet-stream")
+                .send(),
+        )
+        .await
+        .expect("the server waited for the body");
+        response.assert_status(StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.problem().title.as_deref(),
+            Some("Sign-in required")
+        );
     }
 
     // ---- Reads ----

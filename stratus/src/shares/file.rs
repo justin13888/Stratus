@@ -23,8 +23,10 @@ impl MediaRanges for AnyMedia {
 
 /// An opened file, read one span at a time.
 ///
-/// The handle is the one opened after the path was checked, so a rename or a
-/// symlink swapped in after the check cannot change what is read.
+/// Every span is read from the one handle, so a rename or replacement while
+/// the download is in flight cannot mix two files. The path is checked before
+/// it is opened, so a symlink swapped in between the two can still redirect
+/// the open; doing that needs write access inside the share.
 struct OpenFile<F> {
     file: Mutex<F>,
     len: u64,

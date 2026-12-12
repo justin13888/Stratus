@@ -148,7 +148,9 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
             shares::list_share_root,
             shares::list_share_directory,
             shares::get_entry,
-            shares::put_entry.intercept(BodySize::new(max_upload)),
+            shares::put_entry
+                .intercept(shares::RequireCaller)
+                .intercept(BodySize::new(max_upload)),
             shares::delete_entry,
         ]);
     Ok(router.seal())
