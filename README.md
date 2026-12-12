@@ -85,16 +85,16 @@ The rewriting run fails on purpose; review the diff, commit it, and run the test
 
 1. Install some dependencies: `cargo install cargo-watch systemfd`
 2. Generate self-signed TLS certificates: `openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=localhost" && chmod 644 key.pem cert.pem && mv *.pem stratus/`
-3. Copy the example config: `cp stratus/config.example.toml stratus/config.toml`.
-4. (Optional) Edit `stratus/config.toml` to customize your server settings
+3. Copy the example config and create its share folder: `cp stratus/config.example.toml stratus/config.toml && mkdir -p stratus/test/files`.
+4. (Optional) Edit `stratus/config.toml` to customize your server settings. It declares volumes and shares; an unknown option stops startup.
 5. Start development server: `cd stratus && systemfd --no-pid -s 8443 -- cargo watch -x run`
 
 Test with curl (the server speaks HTTP/2 over TLS only):
 
 ```bash
 curl -k --http2 https://localhost:8443/health
-curl -k --http2 https://localhost:8443/shares/test/listing
-curl -k --http2 https://localhost:8443/shares/test/entries/docs%2Freadme.md  # `/` inside a path is sent as %2F
+# Refused with 403 until sign-in exists: an anonymous caller holds no permission on any share.
+curl -k --http2 https://localhost:8443/shares/files/listing
 ```
 
 
@@ -112,11 +112,11 @@ podman compose up
 
 ## Monitoring
 
-Stratus serves Prometheus metrics at `/metrics` on its HTTP/2 + TLS listener, and reports whether every enabled share is reachable at `/health`. Prometheus scrapes it with `scheme: https` (and `tls_config.insecure_skip_verify` for a self-signed certificate).
+Stratus serves Prometheus metrics at `/metrics` on its HTTP/2 + TLS listener, and reports whether every share is reachable at `/health`. Prometheus scrapes it with `scheme: https` (and `tls_config.insecure_skip_verify` for a self-signed certificate).
 
 ## Authentication
 
-There is no sign-in yet: every request is anonymous, so only shares with `guest_ok = true` are readable and nothing is writable. OpenID Connect is planned ([#5](https://github.com/justin13888/Stratus/issues/5)). See [stratus/docs/authorization.md](stratus/docs/authorization.md) for how share access lists are evaluated.
+There is no sign-in yet: every request is anonymous, and an anonymous caller holds no permission on any share, so every share request is refused. OpenID Connect is planned ([#5](https://github.com/justin13888/Stratus/issues/5)), and grants live in the database rather than the configuration ([#6](https://github.com/justin13888/Stratus/issues/6)). See [stratus/docs/authorization.md](stratus/docs/authorization.md).
 
 ## Other Technologies for the Curious
 
