@@ -26,6 +26,7 @@ mod errors;
 mod logging;
 mod metrics;
 mod middleware;
+mod names;
 mod network;
 mod shares;
 mod tls;
@@ -217,6 +218,7 @@ async fn main() -> Result<()> {
 
     for (name, share) in &shares {
         info!("Share '{}': {:?}", name, share.path);
+        report_names(name.clone(), share.path.clone());
     }
 
     let middleware_config = middleware::MiddlewareConfig::from_app_config(
@@ -242,6 +244,27 @@ async fn main() -> Result<()> {
         Shutdown::signals(),
     )
     .await
+}
+
+/// Scan the share at `path` in the background and log every name that breaks
+/// the name policy, without changing anything or delaying startup.
+fn report_names(share: String, path: PathBuf) {
+    tokio::task::spawn_blocking(move || match names::scan(&path) {
+        Ok(findings) => {
+            for finding in &findings {
+                warn!("Share '{}': {}", share, finding);
+            }
+            info!(
+                "Share '{}': name scan found {} problem(s)",
+                share,
+                findings.len()
+            );
+        }
+        Err(e) => warn!(
+            "Share '{}': name scan could not read {:?}: {}",
+            share, path, e
+        ),
+    });
 }
 
 /// The transport settings every server generation is given.
