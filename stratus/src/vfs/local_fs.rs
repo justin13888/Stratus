@@ -1,4 +1,5 @@
 use crate::errors::VfsError;
+use crate::names;
 use futures::stream::{Stream, StreamExt};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::pin::Pin;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncSeek};
 use tokio_stream::wrappers::ReadDirStream;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{Vfs, VfsEntry, VfsFile, VfsMetadata};
 
@@ -116,7 +117,18 @@ impl Vfs for LocalFs {
                     while let Some(entry_result) = stream.next().await {
                         match entry_result {
                             Ok(entry) => {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                                let name = match entry.file_name().into_string() {
+                                    Ok(name) => name,
+                                    Err(name) => {
+                                        warn!(
+                                            "Omitting {:?} from the listing of {:?}: {}",
+                                            name,
+                                            path,
+                                            names::Invalid::NotUtf8
+                                        );
+                                        continue;
+                                    }
+                                };
                                 // Use symlink_metadata to NOT follow symlinks
                                 // This ensures we can detect symlinks before following them
                                 match fs::symlink_metadata(entry.path()).await {
@@ -164,15 +176,31 @@ impl Vfs for LocalFs {
     }
 
     async fn create_dir_all(&self, path: &Path) -> Result<(), VfsError> {
+        // Check the name of every directory that does not exist yet, deepest
+        // first, before creating any of them.
+        let mut missing = path;
+        while fs::symlink_metadata(missing).await.is_err() {
+            names::check_last(missing)?;
+            match missing.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => missing = parent,
+                _ => break,
+            }
+        }
         fs::create_dir_all(path)
             .await
             .map_err(|e| map_io_err(e, path))
     }
 
     async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), VfsError> {
+        names::check_last(path)?;
         fs::write(path, contents)
             .await
             .map_err(|e| map_io_err(e, path))
+    }
+
+    async fn rename(&self, from: &Path, to: &Path) -> Result<(), VfsError> {
+        names::check_last(to)?;
+        fs::rename(from, to).await.map_err(|e| map_io_err(e, from))
     }
 
     async fn read_to_string(&self, path: &Path) -> Result<String, VfsError> {
@@ -274,6 +302,85 @@ mod tests {
             .await
             .unwrap();
         assert!(!is_valid, "Path traversal using .. should be rejected");
+    }
+
+    /// A non-UTF-8 name is omitted from a listing, not listed as a lossy
+    /// name that does not exist.
+    #[tokio::test]
+    async fn test_read_dir_omits_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDir::new().unwrap();
+        std_fs::write(dir.path().join("ok.txt"), "a").unwrap();
+        std_fs::write(dir.path().join("cafe\u{301}"), "a").unwrap();
+        std_fs::write(dir.path().join(OsStr::from_bytes(b"caf\xe9")), "a").unwrap();
+
+        let vfs = LocalFs::new();
+        let mut names: Vec<String> = vfs
+            .read_dir(dir.path())
+            .map(|entry| entry.unwrap().name)
+            .collect()
+            .await;
+        names.sort();
+        assert_eq!(names, ["cafe\u{301}", "ok.txt"]);
+    }
+
+    /// Creating or renaming to a name the policy refuses fails with
+    /// `BadName` and creates nothing.
+    #[tokio::test]
+    async fn test_create_and_rename_refuse_invalid_names() {
+        use crate::names::Invalid;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std_fs::write(root.join("file"), "a").unwrap();
+        let vfs = LocalFs::new();
+        let long = "a".repeat(256);
+        let bad = [
+            (root.join(&long), Invalid::TooLong),
+            (root.join("a\0b"), Invalid::Nul),
+            (root.join(OsStr::from_bytes(b"\xff")), Invalid::NotUtf8),
+            (root.join("missing/.."), Invalid::DotDot),
+        ];
+        for (path, reason) in &bad {
+            let matches =
+                |r: Result<(), VfsError>| matches!(r, Err(VfsError::BadName(i)) if i == *reason);
+            assert!(matches(vfs.write(path, b"x").await), "write {path:?}");
+            assert!(matches(vfs.create_dir_all(path).await), "mkdir {path:?}");
+            assert!(
+                matches(vfs.create_dir_all(&path.join("child")).await),
+                "mkdir under {path:?}"
+            );
+            assert!(
+                matches(vfs.rename(&root.join("file"), path).await),
+                "rename to {path:?}"
+            );
+        }
+        // A missing parent with a bad name is refused before any directory
+        // above it is created.
+        assert!(matches!(
+            vfs.create_dir_all(&root.join("new").join(&long).join("leaf"))
+                .await,
+            Err(VfsError::BadName(Invalid::TooLong))
+        ));
+        let mut left: Vec<_> = std_fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["file"]);
+
+        // Valid names, NFD and differing only by case included, are created.
+        vfs.write(&root.join("cafe\u{301}"), b"x").await.unwrap();
+        vfs.create_dir_all(&root.join("Dir/sub")).await.unwrap();
+        vfs.create_dir_all(&root.join("dir")).await.unwrap();
+        vfs.rename(&root.join("file"), &root.join("File"))
+            .await
+            .unwrap();
+        assert!(root.join("File").is_file() && root.join("Dir/sub").is_dir());
     }
 
     mod path_properties {

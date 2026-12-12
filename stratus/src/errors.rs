@@ -55,6 +55,10 @@ pub enum VfsError {
     #[error("Permission denied: {0:?}")]
     PermissionDenied(PathBuf),
 
+    /// The name the operation would create breaks the name policy.
+    #[error("Invalid name: {0}")]
+    BadName(#[from] crate::names::Invalid),
+
     #[error("I/O error: {0}")]
     IoError(#[from] std::io::Error),
 }
