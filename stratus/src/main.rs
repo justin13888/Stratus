@@ -28,6 +28,8 @@ mod vfs;
 mod watcher;
 
 #[cfg(test)]
+mod path_props;
+#[cfg(test)]
 mod test_utils;
 
 use config::ServerConfig;
