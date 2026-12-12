@@ -860,7 +860,8 @@ mod tests {
     /// the callsite first, through its own thread's default, and cache
     /// `never` for it, so the committed change's event would be dropped. So
     /// the callsite is reached here first, then every cached interest is
-    /// rebuilt with the subscriber in place before the committed change.
+    /// rebuilt with the subscriber in place before the rolled-back change,
+    /// and again before the committed one.
     #[test]
     fn test_changes_are_logged_only_once_committed() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -885,6 +886,10 @@ mod tests {
             })
             .unwrap()
             .unwrap();
+            // The callsite is registered by now, so rebuilding its interest
+            // consults the subscriber, and the rolled-back change below is
+            // checked against a callsite that would log it.
+            tracing::callsite::rebuild_interest_cache();
             let logged_before = events.count();
 
             let rolled_back = change_grants(&store, |tx, audit| {
@@ -909,9 +914,8 @@ mod tests {
             );
             assert!(store.transaction(|tx| list(tx, "docs")).unwrap().is_empty());
 
-            // The callsite is registered by now, and a thread that cached
-            // `never` for it finished doing so before the transaction above;
-            // rebuilding its interest consults the subscriber.
+            // Rebuild again: a thread that was still registering the
+            // callsite during the rebuild above may have cached `never` since.
             tracing::callsite::rebuild_interest_cache();
             change_grants(&store, |tx, audit| {
                 set(
