@@ -7,11 +7,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Json, Router, routing::get};
-use std::path::PathBuf;
-use std::sync::Arc;
 use axum_server::Handle;
 use eyre::{Result, eyre};
 use listenfd::ListenFd;
+use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::{error, info, warn};
 
 mod auth;
@@ -27,6 +27,8 @@ mod tls;
 mod vfs;
 mod watcher;
 
+#[cfg(test)]
+mod path_props;
 #[cfg(test)]
 mod test_utils;
 

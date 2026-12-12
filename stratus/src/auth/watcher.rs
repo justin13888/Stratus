@@ -30,9 +30,7 @@ pub fn start_user_db_watcher(
                     user_store.len()
                 );
                 if user_store.is_empty() {
-                    warn!(
-                        "User database is now empty — no users will be able to authenticate!"
-                    );
+                    warn!("User database is now empty — no users will be able to authenticate!");
                 }
             }
             Err(e) => {

@@ -144,9 +144,7 @@ impl UserStore {
         match self.users.get(username) {
             Some(entry) => {
                 // Verify password using the shared stratus-auth library
-                if stratus_auth::verify_password(password, &entry.password_hash)
-                    .unwrap_or(false)
-                {
+                if stratus_auth::verify_password(password, &entry.password_hash).unwrap_or(false) {
                     Some(
                         User::new(username.to_string())
                             .with_groups(entry.groups.clone())
@@ -209,7 +207,6 @@ impl UserStore {
             },
         );
     }
-
 }
 
 /// Thread-safe user store wrapper that supports hot-reloading

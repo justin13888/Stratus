@@ -26,8 +26,7 @@ pub fn generate_self_signed(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<()> {
-    let key_pair = KeyPair::generate()
-        .map_err(|e| eyre!("Failed to generate key pair: {}", e))?;
+    let key_pair = KeyPair::generate().map_err(|e| eyre!("Failed to generate key pair: {}", e))?;
 
     let mut params = CertificateParams::default();
 
@@ -51,8 +50,7 @@ pub fn generate_self_signed(
     // Set validity period
     let today = chrono::Utc::now();
     let now = rcgen::date_time_ymd(today.year(), today.month() as u8, today.day() as u8);
-    let not_after = now
-        + std::time::Duration::from_secs(u64::from(validity_days) * 86400);
+    let not_after = now + std::time::Duration::from_secs(u64::from(validity_days) * 86400);
     params.not_before = now;
     params.not_after = not_after;
 
@@ -125,16 +123,17 @@ mod tests {
 
         let result = generate_self_signed(
             "localhost",
-            &[
-                "localhost".to_string(),
-                "127.0.0.1".to_string(),
-            ],
+            &["localhost".to_string(), "127.0.0.1".to_string()],
             365,
             &cert_path,
             &key_path,
         );
 
-        assert!(result.is_ok(), "Certificate generation failed: {:?}", result);
+        assert!(
+            result.is_ok(),
+            "Certificate generation failed: {:?}",
+            result
+        );
         assert!(cert_path.exists(), "Certificate file not created");
         assert!(key_path.exists(), "Key file not created");
 
@@ -220,6 +219,9 @@ mod tests {
         assert!(!result.unwrap()); // Should NOT regenerate
 
         // Files should still have original content
-        assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), "existing cert");
+        assert_eq!(
+            std::fs::read_to_string(&cert_path).unwrap(),
+            "existing cert"
+        );
     }
 }

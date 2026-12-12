@@ -202,7 +202,12 @@ mod tests {
         let cert_der = cert.der().to_vec();
 
         let mut store = UserStore::new();
-        store.add_user("alice".to_string(), "hash".to_string(), vec![], HashMap::new());
+        store.add_user(
+            "alice".to_string(),
+            "hash".to_string(),
+            vec![],
+            HashMap::new(),
+        );
         let provider = MtlsAuthProvider::new(ReloadableUserStore::new(store), MtlsUserMapping::Cn);
 
         let req = make_request_with_cert(cert_der);
