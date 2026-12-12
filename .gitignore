@@ -5,6 +5,8 @@
 
 # Config files
 config.toml
+# The Kubernetes base's server config is part of the deployment
+!deploy/k8s/base/config.toml
 
 # User database files
 users.toml

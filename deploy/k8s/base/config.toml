@@ -1,0 +1,38 @@
+# Stratus server config for Kubernetes, mounted at /app/config.toml from the
+# stratus-config ConfigMap. Every option is documented in
+# stratus/config.example.toml; the server refuses a key it does not know. A
+# test checks this file against the configuration schema.
+#
+# An overlay replaces this file with its own (configMapGenerator with
+# behavior: replace), keeping the paths below where the StatefulSet mounts them.
+
+[server]
+bind_address = "0.0.0.0"
+port = 8443
+# The state PVC: stratus.db and its hourly snapshots/stratus.db, which the
+# stratus-db-snapshot CronJob copies.
+workdir = "/var/lib/stratus"
+
+[tls]
+# The stratus-tls Secret cert-manager writes, mounted as a directory so a
+# renewal is picked up without a restart.
+cert_file = "/etc/stratus/tls/tls.crt"
+key_file = "/etc/stratus/tls/tls.key"
+
+[logging]
+level = "info"
+
+# Sign-in needs an [oidc] section pointing at your identity provider; without
+# one nobody can sign in and every share request is refused.
+# [oidc]
+# issuer = "https://auth.example.com/application/o/stratus/"
+# client_id = "stratus"
+
+# Each volume needs a PVC mounted at its path (the volume-data claim here).
+[volumes.data]
+path = "/srv/stratus/data"
+
+[shares.files]
+volume = "data"
+folder = "files"
+mode = "plaintext"
