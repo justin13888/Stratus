@@ -106,6 +106,53 @@ level = "info"
 # Minimum response size to compress with gzip, br, or zstd (bytes)
 # compression_min_size = 1024
 
+[oidc]
+# Sign-in is through an OpenID Connect provider only, and this section is what
+# enables it: without it nobody can sign in, and every share request is refused.
+# The provider says who a user is; Stratus then issues its own short-lived tokens.
+# Register Stratus at the provider with a loopback redirect URI
+# (http://127.0.0.1, any port), as native apps sign in through the system browser.
+# See stratus/docs/authentication.md.
+
+# The issuer identifier, exactly as the provider states it (https only, or http
+# on a loopback address for local testing)
+issuer = "https://auth.example.com/application/o/stratus/"
+
+# The client ID Stratus is registered under
+client_id = "stratus"
+
+# A file holding the client secret, for a confidential client. Without it Stratus
+# signs in as a public client, protected by PKCE.
+# client_secret_file = "/run/secrets/stratus-oidc-client-secret"
+
+# Scopes requested at sign-in ("openid" is always requested). Without a provider
+# refresh token, which many providers issue only for "offline_access", a session
+# ends every sessions.identity_max_age.
+# scopes = ["openid", "profile", "offline_access"]
+
+# The ID token claim shown as the username. Users are identified by issuer and
+# subject, never by this.
+# username_claim = "preferred_username"
+
+# The ID token claim listing the user's groups
+# groups_claim = "groups"
+
+# Members of this provider group are administrators
+# admin_group = "stratus-admins"
+
+[sessions]
+# How long an access token is accepted (seconds)
+# access_token_lifetime = 600
+
+# How long a session lasts from sign-in, however often it refreshes (seconds)
+# session_lifetime = 2592000
+
+# How long the provider's word on a user and their groups is trusted (seconds).
+# A refresh after this asks the provider again, and ends the session if it
+# refuses: a user removed from a group loses it within this plus
+# access_token_lifetime.
+# identity_max_age = 3600
+
 # Volumes and shares
 #
 # A volume is a directory tree on the server, declared as [volumes.<name>].
@@ -119,7 +166,7 @@ level = "info"
 # - Symlinks inside a share are never served.
 #
 # Who may use a share is not configured here: grants are kept in the database.
-# There is no sign-in yet, so a running server refuses every share request.
+# Until grants are implemented, every signed-in user may read and write every share.
 
 [volumes.local]
 # Where the volume is mounted on the server

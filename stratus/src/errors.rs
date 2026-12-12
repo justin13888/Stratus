@@ -111,6 +111,12 @@ pub enum ConfigError {
 
     #[error("Share '{share}' has unsupported option enabled: {reason}")]
     UnsupportedShareOption { share: String, reason: &'static str },
+
+    #[error("Invalid [oidc] section: {0}")]
+    BadOidc(String),
+
+    #[error("Invalid [sessions] section: {0}")]
+    BadSessions(String),
 }
 
 #[cfg(test)]

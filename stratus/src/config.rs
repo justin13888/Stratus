@@ -65,9 +65,18 @@ pub struct ServerConfig {
     #[serde(default)]
     pub network: NetworkConfig,
 
-    /// Security and authentication settings
+    /// Security settings
     #[serde(default)]
     pub security: SecurityConfig,
+
+    /// Sign-in through an OpenID Connect provider. Without it nobody can sign
+    /// in, so every share request is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcConfig>,
+
+    /// How long signed-in sessions and their tokens last
+    #[serde(default)]
+    pub sessions: SessionsConfig,
 
     /// The volumes shares live on, by name
     #[serde(default)]
@@ -236,6 +245,68 @@ pub struct SecurityConfig {
     pub compression_min_size: u64,
 }
 
+/// The OpenID Connect provider users sign in through.
+///
+/// The provider only says who a user is. Stratus issues its own tokens, and
+/// nothing the provider sends unlocks an E2EE key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    /// The issuer identifier, exactly as the provider's discovery document
+    /// and ID tokens state it. Must be `https`, or `http` on a loopback
+    /// address for local testing.
+    pub issuer: String,
+
+    /// The client ID Stratus is registered under at the provider
+    pub client_id: String,
+
+    /// A file holding the client secret, for a confidential client. Without
+    /// it Stratus signs in as a public client, with PKCE alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_file: Option<PathBuf>,
+
+    /// The scopes requested at sign-in. `openid` is always requested. A
+    /// provider that issues refresh tokens only for `offline_access` needs it
+    /// here, or sessions end every `sessions.identity_max_age`.
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+
+    /// The ID token claim whose value is shown as the username. Never used to
+    /// identify a user: that is the issuer and subject.
+    #[serde(default = "default_username_claim")]
+    pub username_claim: String,
+
+    /// The ID token claim listing the user's groups, as an array of strings
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+
+    /// Members of this provider group are administrators. Without it nobody
+    /// is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_group: Option<String>,
+}
+
+/// How long sessions and their tokens last, in seconds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionsConfig {
+    /// How long an access token is accepted for
+    #[serde(default = "default_access_token_lifetime")]
+    pub access_token_lifetime: u64,
+
+    /// How long a session lasts from sign-in, however often it refreshes
+    #[serde(default = "default_session_lifetime")]
+    pub session_lifetime: u64,
+
+    /// How long the identity provider's word on a user and their groups is
+    /// trusted. A refresh after this asks the provider again, and ends the
+    /// session if the provider refuses. A user removed from a group at the
+    /// provider loses what it gave them within this plus
+    /// `access_token_lifetime`.
+    #[serde(default = "default_identity_max_age")]
+    pub identity_max_age: u64,
+}
+
 /// A volume: a directory tree Stratus serves shares from, declared as
 /// `[volumes.<name>]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +435,32 @@ fn default_compression_min_size() -> u64 {
     1024 // 1KB
 }
 
+fn default_oidc_scopes() -> Vec<String> {
+    ["openid", "profile", "offline_access"]
+        .map(String::from)
+        .to_vec()
+}
+
+fn default_username_claim() -> String {
+    "preferred_username".to_string()
+}
+
+fn default_groups_claim() -> String {
+    "groups".to_string()
+}
+
+fn default_access_token_lifetime() -> u64 {
+    10 * 60
+}
+
+fn default_session_lifetime() -> u64 {
+    30 * 24 * 60 * 60
+}
+
+fn default_identity_max_age() -> u64 {
+    60 * 60
+}
+
 fn default_true() -> bool {
     true
 }
@@ -424,6 +521,76 @@ impl Default for SecurityConfig {
     }
 }
 
+impl Default for SessionsConfig {
+    fn default() -> Self {
+        Self {
+            access_token_lifetime: default_access_token_lifetime(),
+            session_lifetime: default_session_lifetime(),
+            identity_max_age: default_identity_max_age(),
+        }
+    }
+}
+
+impl OidcConfig {
+    /// Refuse a provider configuration sign-in could not work with.
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |reason: String| Err(ConfigError::BadOidc(reason));
+        let issuer = match url::Url::parse(&self.issuer) {
+            Ok(issuer) => issuer,
+            Err(e) => return bad(format!("issuer {:?} is not a URL: {e}", self.issuer)),
+        };
+        let loopback = match issuer.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            None => false,
+        };
+        let secure = issuer.scheme() == "https" || (issuer.scheme() == "http" && loopback);
+        if !secure || issuer.query().is_some() || issuer.fragment().is_some() {
+            return bad(format!(
+                "issuer {:?} must be an https URL with no query or fragment",
+                self.issuer
+            ));
+        }
+        if self.client_id.is_empty() {
+            return bad("client_id is empty".to_string());
+        }
+        if self.username_claim.is_empty() || self.groups_claim.is_empty() {
+            return bad("username_claim and groups_claim must name a claim".to_string());
+        }
+        if let Some(file) = &self.client_secret_file
+            && !file.is_file()
+        {
+            return bad(format!("client_secret_file {file:?} is not a file"));
+        }
+        Ok(())
+    }
+}
+
+impl SessionsConfig {
+    /// Refuse lifetimes that cannot nest: an access token outliving its
+    /// session, or a lifetime of zero.
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |reason: &str| Err(ConfigError::BadSessions(reason.to_string()));
+        if self.access_token_lifetime == 0
+            || self.session_lifetime == 0
+            || self.identity_max_age == 0
+        {
+            return bad("every lifetime must be at least one second");
+        }
+        if self.access_token_lifetime > self.session_lifetime {
+            return bad("access_token_lifetime must not exceed session_lifetime");
+        }
+        // Stored as SQLite integers of Unix seconds.
+        if self.session_lifetime > i64::MAX as u64 / 2
+            || self.identity_max_age > i64::MAX as u64 / 2
+        {
+            return bad("a lifetime is too large");
+        }
+        Ok(())
+    }
+}
+
 impl ServerConfig {
     /// Load configuration from a TOML file
     pub fn from_file(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
@@ -452,6 +619,10 @@ impl ServerConfig {
         if !self.tls.key_file.exists() {
             return Err(ConfigError::KeyNotFound(self.tls.key_file.clone()));
         }
+        if let Some(oidc) = &self.oidc {
+            oidc.validate()?;
+        }
+        self.sessions.validate()?;
 
         let mut volume_roots = Vec::with_capacity(self.volumes.len());
         for (name, volume) in &self.volumes {
@@ -674,6 +845,8 @@ mod tests {
         assert_eq!(documented, schema);
         assert!(config.logging.access_log);
         assert!(config.server.workdir.is_some());
+        let oidc = config.oidc.unwrap();
+        assert!(oidc.client_secret_file.is_some() && oidc.admin_group.is_some());
     }
 
     /// A temporary directory holding TLS files and a volume, to write
@@ -933,6 +1106,61 @@ mod tests {
                 "{first} {second}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_oidc_issuer_must_be_https_or_loopback() {
+        let fx = Fixture::new();
+        let oidc = |issuer: &str| format!("[oidc]\nissuer = {issuer:?}\nclient_id = \"s\"\n");
+        for good in [
+            "https://idp.example/realms/home",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080/x",
+            "http://localhost:9000",
+        ] {
+            let config = fx.load(&oidc(good)).unwrap();
+            assert_eq!(config.oidc.unwrap().scopes[0], "openid");
+        }
+        for bad in [
+            "http://idp.example",
+            "https://idp.example/?a=b",
+            "https://idp.example/#f",
+            "idp.example",
+        ] {
+            let result = fx.load(&oidc(bad));
+            assert!(
+                matches!(result, Err(ConfigError::BadOidc(_))),
+                "{bad}: {result:?}"
+            );
+        }
+        let result = fx.load("[oidc]\nissuer = \"https://idp\"\nclient_id = \"\"\n");
+        assert!(matches!(result, Err(ConfigError::BadOidc(_))), "{result:?}");
+        let result = fx.load(&format!(
+            "{}client_secret_file = {:?}\n",
+            oidc("https://idp"),
+            fx.path("missing-secret")
+        ));
+        assert!(matches!(result, Err(ConfigError::BadOidc(_))), "{result:?}");
+    }
+
+    #[test]
+    fn test_session_lifetimes_must_nest() {
+        let fx = Fixture::new();
+        for bad in [
+            "access_token_lifetime = 0",
+            "identity_max_age = 0",
+            "access_token_lifetime = 100\nsession_lifetime = 50",
+            "session_lifetime = 9223372036854775807",
+        ] {
+            let result = fx.load(&format!("[sessions]\n{bad}\n"));
+            assert!(
+                matches!(result, Err(ConfigError::BadSessions(_))),
+                "{bad}: {result:?}"
+            );
+        }
+        let config = fx.load("").unwrap();
+        assert!(config.oidc.is_none());
+        assert_eq!(config.sessions.access_token_lifetime, 600);
     }
 
     #[test]

@@ -42,7 +42,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The schema's migrations, in order. Migration `i` takes the database from
 /// version `i` to version `i + 1`. Append only: never edit or reorder one
 /// that has shipped.
-pub const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_initial.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_initial.sql"),
+    include_str!("migrations/0002_sessions.sql"),
+];
 
 /// Why the state store could not do what was asked.
 #[derive(Debug, Error)]
@@ -96,6 +99,22 @@ impl Store {
     pub fn schema_version(&self) -> Result<u32, DbError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         user_version(&conn)
+    }
+
+    /// Run `f` in one immediate transaction on the store's connection,
+    /// committing what it did when it returns `Ok`.
+    ///
+    /// The connection is held for the whole call, so `f` must not wait on
+    /// anything but the database.
+    pub fn transaction<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, DbError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Write a consistent copy of the database to `dest`, replacing any file
