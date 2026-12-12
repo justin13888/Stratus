@@ -2611,9 +2611,16 @@
             "$ref": "#/components/schemas/EntryKind",
             "description": "Whether it is a file or a directory."
           },
-          "original_path": {
-            "description": "Where it was deleted from: its names from the share's root, joined\nby `/`.",
+          "name": {
+            "description": "The name it had, and is restored under unless another is asked for.",
             "type": "string"
+          },
+          "parent": {
+            "description": "The ID of the directory now indexed where it was deleted from, which\nit is restored into unless another is asked for; absent where nothing\nis indexed there any more (the directory was deleted or moved away).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "size": {
             "description": "A file's size in bytes when it was deleted; absent for a directory.",
@@ -2627,7 +2634,7 @@
         },
         "required": [
           "id",
-          "original_path",
+          "name",
           "kind",
           "deleted_at"
         ],

@@ -135,9 +135,12 @@ impl From<TreeError> for Stop<TrashError> {
 pub struct TrashItem {
     /// The item's ID in the share's trash.
     pub id: u64,
-    /// Where it was deleted from: its names from the share's root, joined
-    /// by `/`.
-    pub original_path: String,
+    /// The name it had, and is restored under unless another is asked for.
+    pub name: String,
+    /// The ID of the directory now indexed where it was deleted from, which
+    /// it is restored into unless another is asked for; absent where nothing
+    /// is indexed there any more (the directory was deleted or moved away).
+    pub parent: Option<String>,
     /// Whether it is a file or a directory.
     pub kind: EntryKind,
     /// A file's size in bytes when it was deleted; absent for a directory.
@@ -277,6 +280,44 @@ fn now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// A trash item's record.
+struct Deleted<'a> {
+    item: i64,
+    /// Its names from the share's root, joined by `/`: kept in the record
+    /// only, to restore it where it was, and never given out.
+    original: &'a [u8],
+    is_dir: bool,
+    size: u64,
+    deleted_at: i64,
+}
+
+/// The trash item `deleted` of the tree `key`, as the API describes it.
+fn item_in(tx: &Transaction<'_>, key: &str, deleted: Deleted<'_>) -> rusqlite::Result<TrashItem> {
+    let mut names = deleted.original.split(|b| *b == b'/');
+    let name = names.next_back().unwrap_or_default();
+    // The directory indexed where it was deleted from, found without
+    // indexing anything.
+    let mut parent = Some(index::root(tx, key)?);
+    for component in names {
+        parent = match parent {
+            Some(dir) => index::find_child(tx, dir, component)?,
+            None => break,
+        };
+    }
+    Ok(TrashItem {
+        id: u64::try_from(deleted.item).unwrap_or_default(),
+        name: String::from_utf8_lossy(name).into_owned(),
+        parent: parent.map(|id| id.to_string()),
+        kind: if deleted.is_dir {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+        size: (!deleted.is_dir).then_some(deleted.size),
+        deleted_at: u64::try_from(deleted.deleted_at).unwrap_or_default(),
+    })
+}
+
 /// Whether `error`, from moving an entry into or out of the trash, is the
 /// kernel refusing a rename across filesystems.
 fn across_filesystems(error: &std::io::Error) -> bool {
@@ -359,17 +400,17 @@ impl Share {
             })?;
             let item = tx.last_insert_rowid();
             index::retire(tx, &self.key, id)?;
-            Ok(TrashItem {
-                id: u64::try_from(item).unwrap_or_default(),
-                original_path: String::from_utf8_lossy(&original).into_owned(),
-                kind: if is_dir {
-                    EntryKind::Directory
-                } else {
-                    EntryKind::File
+            Ok(item_in(
+                tx,
+                &self.key,
+                Deleted {
+                    item,
+                    original: &original,
+                    is_dir,
+                    size,
+                    deleted_at,
                 },
-                size: (!is_dir).then_some(size),
-                deleted_at: u64::try_from(deleted_at).unwrap_or_default(),
-            })
+            )?)
         })
     }
 
@@ -384,23 +425,32 @@ impl Share {
                     "SELECT id, original_path, is_dir, size, deleted_at FROM trash
                      WHERE share = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
                 )?;
-                stmt.query_map(params![self.key, cursor, i64::from(limit) + 1], |row| {
-                    let is_dir: bool = row.get(2)?;
-                    let size: i64 = row.get(3)?;
-                    Ok(TrashItem {
-                        id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default(),
-                        original_path: String::from_utf8_lossy(&row.get::<_, Vec<u8>>(1)?)
-                            .into_owned(),
-                        kind: if is_dir {
-                            EntryKind::Directory
-                        } else {
-                            EntryKind::File
-                        },
-                        size: (!is_dir).then(|| u64::try_from(size).unwrap_or_default()),
-                        deleted_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+                let rows = stmt
+                    .query_map(params![self.key, cursor, i64::from(limit) + 1], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.into_iter()
+                    .map(|(item, original, is_dir, size, deleted_at)| {
+                        item_in(
+                            tx,
+                            &self.key,
+                            Deleted {
+                                item,
+                                original: &original,
+                                is_dir,
+                                size: u64::try_from(size).unwrap_or_default(),
+                                deleted_at,
+                            },
+                        )
                     })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
+                    .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(ShareError::from)?;
         let more = items.len() > limit as usize;
@@ -609,7 +659,8 @@ mod tests {
     #[derive(Debug, Deserialize)]
     struct Item {
         id: u64,
-        original_path: String,
+        name: String,
+        parent: Option<String>,
         kind: String,
         size: Option<u64>,
     }
@@ -736,8 +787,12 @@ mod tests {
         deleted.assert_status(StatusCode::OK);
         let docs_item: Item = deleted.json();
         assert_eq!(
-            (docs_item.original_path.as_str(), docs_item.kind.as_str()),
-            ("docs", "directory")
+            (
+                docs_item.name.as_str(),
+                docs_item.parent.as_deref(),
+                docs_item.kind.as_str()
+            ),
+            ("docs", Some(root.as_str()), "directory")
         );
         assert_eq!(docs_item.size, None);
         assert!(!files.join("docs").exists());
@@ -953,6 +1008,40 @@ mod tests {
         );
         assert!(dir.path().join("f.txt").is_file());
         assert!(!dir.path().join(".stratus").exists(), "nothing was adopted");
+        server.client.assert_conformance();
+    }
+
+    #[tokio::test]
+    async fn test_an_item_names_its_directory_by_id_while_it_is_indexed() {
+        let volume = tempfile::tempdir().unwrap();
+        let share = adopted_share_at(volume.path());
+        std::fs::create_dir_all(share.path.join("d/e")).unwrap();
+        std::fs::write(share.path.join("d/e/f.txt"), "f").unwrap();
+        let server = server(share, &[("alice", Access::Write)]);
+        let alice = &server.tokens["alice"];
+        let root = server.root(alice).await;
+        let d = server.lookup(alice, &root, "d").await;
+        let e = server.lookup(alice, &d, "e").await;
+        let f = server.lookup(alice, &e, "f.txt").await;
+
+        let f_item: Item = server.delete(alice, &f).await.json();
+        assert_eq!(
+            (f_item.name.as_str(), f_item.parent.as_deref()),
+            ("f.txt", Some(e.as_str()))
+        );
+        // Its directory deleted after it, nothing is indexed where it was.
+        server.delete(alice, &d).await.assert_status(StatusCode::OK);
+        let listed: Vec<Item> = server.list(alice, "").await.json_at("/items");
+        let f_listed = listed.iter().find(|i| i.id == f_item.id).unwrap();
+        assert_eq!(
+            (f_listed.name.as_str(), f_listed.parent.as_deref()),
+            ("f.txt", None)
+        );
+        problem(
+            &server.restore(alice, f_item.id, json!({})).await,
+            StatusCode::CONFLICT,
+            "urn:stratus:problem:original-location-gone",
+        );
         server.client.assert_conformance();
     }
 
