@@ -3,8 +3,8 @@
 //! A share-relative path travels as one path parameter, so a `/` inside it is
 //! sent as `%2F`: kynos routes no catch-all, and one parameter is a path
 //! template the API document can state truthfully. The file API addressed by
-//! node IDs (`nodes`, #19) serves reads without paths; these path endpoints
-//! stay until writes move onto node IDs too.
+//! node IDs (`nodes`, #19) reads without paths, and is the only way to write
+//! (`nodes::writes`, #2); these path endpoints read and delete.
 
 pub use directory::Listing;
 pub use file::AnyMedia;
@@ -12,8 +12,6 @@ pub use state::ShareState;
 
 use std::path::{Path as FsPath, PathBuf};
 
-use kynos::extract::body::binary::Binary;
-use kynos::http::media::OctetStream;
 use kynos::prelude::*;
 use kynos::response::range::served::{Conditions, Delivery};
 use tracing::{debug, error, info, warn};
@@ -21,7 +19,7 @@ use tracing::{debug, error, info, warn};
 use crate::auth::user::{Home, claim_home};
 use crate::auth::{AccessToken, User};
 use crate::config::Share;
-use crate::errors::{ShareError, VfsError};
+use crate::errors::ShareError;
 use crate::vfs::backend::LocalFs;
 use crate::vfs::{Vfs, VfsMetadata};
 use authz::Access;
@@ -53,17 +51,6 @@ pub struct SharedPath {
     /// The entry's path relative to the share root, with each `/` sent as
     /// `%2F`.
     pub path: String,
-}
-
-/// What an upload answers with.
-#[derive(Reply)]
-pub enum Uploaded {
-    /// A new file was created.
-    #[reply(status = 201, description = "the file was created")]
-    Created,
-    /// An existing file was replaced.
-    #[reply(status = 204, description = "the file was replaced")]
-    Replaced,
 }
 
 /// Lists the root directory of a share.
@@ -110,22 +97,6 @@ pub async fn get_entry(
     };
     record_share_request(&state, &entry.share, bytes_served, result.is_ok());
     result.map(|(_, delivery)| delivery)
-}
-
-/// Uploads a file to a share, creating or replacing it.
-///
-/// Missing parent directories are created.
-#[kynos::put("/shares/{share}/entries/{path}")]
-pub async fn put_entry(
-    Auth(caller): Auth<AccessToken>,
-    Inject(state): Inject<LocalShares>,
-    Path(entry): Path<SharedPath>,
-    body: Binary<OctetStream>,
-) -> Result<Uploaded, ShareError> {
-    let body = body.into_inner();
-    let result = upload(&state, &caller.user, &entry.share, &entry.path, &body).await;
-    record_share_request(&state, &entry.share, body.len() as u64, result.is_ok());
-    result
 }
 
 /// Deletes a file, or a directory and everything in it, from a share.
@@ -276,7 +247,11 @@ async fn own_home<V: Vfs>(
         return Err(ShareError::Internal);
     }
     match state.vfs.metadata(&path).await {
-        Ok(metadata) if metadata.is_dir && !metadata.is_symlink => Ok(Share { path, homes: false }),
+        Ok(metadata) if metadata.is_dir && !metadata.is_symlink => Ok(Share {
+            path,
+            homes: false,
+            journals: homes.journals.clone(),
+        }),
         Ok(_) => {
             error!(
                 "The home of user {} is not a directory: {:?}",
@@ -398,143 +373,6 @@ async fn read<V: Vfs>(
     Ok((resolved.metadata.len, delivery))
 }
 
-/// Lexically normalize a path by resolving `.` and `..` components without
-/// touching the filesystem. This is used to detect path-traversal in write
-/// operations where the target file does not yet exist.
-fn normalize_path(path: &FsPath) -> PathBuf {
-    use std::path::Component;
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                result.pop();
-            }
-            Component::CurDir => {}
-            c => result.push(c),
-        }
-    }
-    result
-}
-
-/// Write `body` to `file_path` in the share.
-async fn upload<V: Vfs>(
-    state: &ShareState<V>,
-    user: &User,
-    share_name: &str,
-    file_path: &str,
-    body: &[u8],
-) -> Result<Uploaded, ShareError> {
-    let share = &authorized_share(state, user, share_name, Access::Write).await?;
-
-    let canonical_share_path = canonical_root(&state.vfs, share).await?;
-
-    // Build the target path and lexically normalize to catch `..` traversal
-    let target = normalize_path(&canonical_share_path.join(file_path));
-    if target == canonical_share_path {
-        return Err(ShareError::BadPath("cannot upload to the share root"));
-    }
-    if !target.starts_with(&canonical_share_path) {
-        warn!(
-            "Upload path traversal attempt: {:?} escapes {:?}",
-            target, canonical_share_path
-        );
-        return Err(ShareError::Forbidden("the path leaves the share"));
-    }
-
-    let parent = target
-        .parent()
-        .map(FsPath::to_path_buf)
-        .ok_or(ShareError::BadPath("the path names no file"))?;
-
-    // Before creating anything, resolve the deepest existing ancestor of the
-    // parent: a symlink there would make `create_dir_all` build directories
-    // outside the share before the check after it could refuse.
-    let mut ancestor = parent.clone();
-    loop {
-        match state.vfs.canonicalize(&ancestor).await {
-            Ok(resolved) if resolved.starts_with(&canonical_share_path) => break,
-            Ok(resolved) => {
-                warn!(
-                    "Upload ancestor {:?} resolves outside share {:?}",
-                    resolved, canonical_share_path
-                );
-                return Err(ShareError::Forbidden("the path leaves the share"));
-            }
-            Err(_) => {
-                if !ancestor.pop() || !ancestor.starts_with(&canonical_share_path) {
-                    return Err(ShareError::BadPath("the path cannot be created"));
-                }
-            }
-        }
-    }
-
-    // Ensure parent directory exists (create if needed) then re-validate via
-    // canonicalize to catch any symlink-based escape in intermediate dirs.
-    if let Err(e) = state.vfs.create_dir_all(&parent).await {
-        if let VfsError::BadName(invalid) = e {
-            return Err(ShareError::BadPath(invalid.reason()));
-        }
-        warn!(
-            "Failed to create parent directories for {:?}: {}",
-            target, e
-        );
-        return Err(ShareError::Internal);
-    }
-    match state.vfs.canonicalize(&parent).await {
-        Ok(canonical_parent) if canonical_parent.starts_with(&canonical_share_path) => {}
-        Ok(canonical_parent) => {
-            warn!(
-                "Upload parent {:?} resolves outside share {:?}",
-                canonical_parent, canonical_share_path
-            );
-            return Err(ShareError::Forbidden("the path leaves the share"));
-        }
-        Err(e) => {
-            warn!("Failed to canonicalize parent {:?}: {}", parent, e);
-            return Err(ShareError::Internal);
-        }
-    }
-
-    // Check if file already exists (determines response code)
-    let existing = state.vfs.metadata(&target).await.ok();
-    let file_exists = existing.is_some();
-
-    if existing.as_ref().is_some_and(|m| m.is_dir) {
-        return Err(ShareError::WrongKind(
-            "the path names a directory, not a file",
-        ));
-    }
-
-    // `write` follows a symlink at the target, so one is refused, as reads
-    // refuse it.
-    if existing.is_some_and(|m| m.is_symlink) {
-        warn!("Upload to symlink denied: {:?}", target);
-        return Err(ShareError::Forbidden("the path is a symlink"));
-    }
-
-    if let Err(e) = state.vfs.write(&target, body).await {
-        if let VfsError::BadName(invalid) = e {
-            return Err(ShareError::BadPath(invalid.reason()));
-        }
-        warn!("Failed to write {:?}: {}", target, e);
-        return Err(ShareError::Internal);
-    }
-
-    info!(
-        "User {:?} uploaded {} bytes to share '{}' path {:?}",
-        user.username,
-        body.len(),
-        share_name,
-        target
-    );
-
-    Ok(if file_exists {
-        Uploaded::Replaced
-    } else {
-        Uploaded::Created
-    })
-}
-
 /// Delete the file or directory at `file_path` in the share.
 async fn delete<V: Vfs>(
     state: &ShareState<V>,
@@ -634,11 +472,7 @@ mod tests {
     /// A client of a server with a user `username` signed in and granted
     /// write on every share, sending their access token on every request, or
     /// no token where `username` is none.
-    fn client_as(
-        shares: HashMap<String, Share>,
-        username: Option<&str>,
-        max_upload: u64,
-    ) -> TestClient<crate::App> {
+    fn client_as(shares: HashMap<String, Share>, username: Option<&str>) -> TestClient<crate::App> {
         let auth = crate::auth::testing::service(None, None);
         let token = username.map(|username| auth.sign_in_as(username, &[]));
         if let Some(username) = username {
@@ -647,7 +481,7 @@ mod tests {
             }
         }
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), max_upload).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         let client = TestClient::new(router.build(app).unwrap());
         match token {
             Some(token) => client.with_default_header("authorization", &format!("Bearer {token}")),
@@ -688,7 +522,7 @@ mod tests {
                 crate::metrics::MetricsHandle::detached(),
                 auth.clone(),
             );
-            let router = crate::router(&MiddlewareConfig::default(), 1024 * 1024).unwrap();
+            let router = crate::router(&MiddlewareConfig::default()).unwrap();
             Self {
                 auth,
                 client: TestClient::new(router.build(app).unwrap()),
@@ -702,11 +536,11 @@ mod tests {
     }
 
     fn anonymous(shares: HashMap<String, Share>) -> TestClient<crate::App> {
-        client_as(shares, None, 1024 * 1024)
+        client_as(shares, None)
     }
 
     fn alice(shares: HashMap<String, Share>) -> TestClient<crate::App> {
-        client_as(shares, Some("alice"), 1024 * 1024)
+        client_as(shares, Some("alice"))
     }
 
     /// One share named `name` over `dir`.
@@ -806,37 +640,12 @@ mod tests {
         std::fs::write(dir.path().join("keep.txt"), "kept").unwrap();
         let client = anonymous(one_share("pub", dir.path()));
         client
-            .put("/shares/pub/entries/new.txt")
-            .body("application/octet-stream", "data")
-            .send()
-            .await
-            .assert_status(StatusCode::UNAUTHORIZED);
-        client
             .delete("/shares/pub/entries/keep.txt")
             .send()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
-        assert!(!dir.path().join("new.txt").exists());
         assert!(dir.path().join("keep.txt").exists());
         client.assert_conformance();
-    }
-
-    /// An anonymous upload is refused from its head: a body that never
-    /// arrives is not waited for.
-    #[tokio::test]
-    async fn test_anonymous_upload_is_refused_before_its_body() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = anonymous(one_share("pub", dir.path()));
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            client
-                .put("/shares/pub/entries/new.txt")
-                .stalled_body("application/octet-stream")
-                .send(),
-        )
-        .await
-        .expect("the server waited for the body");
-        response.assert_status(StatusCode::UNAUTHORIZED);
     }
 
     // ---- Homes ----
@@ -845,10 +654,7 @@ mod tests {
     fn homes_at(dir: &std::path::Path) -> HashMap<String, Share> {
         HashMap::from([(
             crate::config::HOME_SHARE.to_string(),
-            Share {
-                path: dir.to_path_buf(),
-                homes: true,
-            },
+            crate::test_utils::homes_at(dir),
         )])
     }
 
@@ -872,17 +678,7 @@ mod tests {
         listing.assert_status(StatusCode::OK);
         assert!(listed_names(&listing).is_empty());
         assert!(dir.path().join("alice").is_dir());
-        client
-            .put("/shares/home/entries/notes.txt")
-            .bearer(&alice)
-            .body("application/octet-stream", "mine")
-            .send()
-            .await
-            .assert_status(StatusCode::CREATED);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("alice/notes.txt")).unwrap(),
-            "mine"
-        );
+        std::fs::write(dir.path().join("alice/notes.txt"), "mine").unwrap();
         let read = client
             .get("/shares/home/entries/notes.txt")
             .bearer(&alice)
@@ -944,15 +740,13 @@ mod tests {
             let token = server.sign_in(username, &[]);
             server
                 .client
-                .put("/shares/home/entries/x.txt")
+                .get("/shares/home/listing")
                 .bearer(&token)
-                .body("application/octet-stream", "x")
                 .send()
                 .await
                 .assert_status(StatusCode::FORBIDDEN);
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        assert!(!dir.path().parent().unwrap().join("x.txt").exists());
         server.client.assert_conformance();
     }
 
@@ -967,9 +761,8 @@ mod tests {
         let eve = server.sign_in("eve", &[]);
         server
             .client
-            .put("/shares/home/entries/x.txt")
+            .get("/shares/home/listing")
             .bearer(&eve)
-            .body("application/octet-stream", "x")
             .send()
             .await
             .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1032,19 +825,11 @@ mod tests {
             .await
             .assert_status(StatusCode::NOT_FOUND);
         client
-            .put("/shares/private/entries/new.txt")
-            .bearer(&alice)
-            .body("application/octet-stream", "data")
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
-        client
             .delete("/shares/private/entries/secret.txt")
             .bearer(&alice)
             .send()
             .await
             .assert_status(StatusCode::NOT_FOUND);
-        assert!(!dir.path().join("new.txt").exists());
         assert!(dir.path().join("secret.txt").exists());
 
         let as_admin = client
@@ -1054,13 +839,6 @@ mod tests {
             .await;
         as_admin.assert_status(StatusCode::OK);
         assert_eq!(as_admin.text(), "data");
-        client
-            .put("/shares/private/entries/new.txt")
-            .bearer(&root)
-            .body("application/octet-stream", "data")
-            .send()
-            .await
-            .assert_status(StatusCode::CREATED);
         client.assert_conformance();
     }
 
@@ -1087,19 +865,11 @@ mod tests {
             .await
             .assert_status(StatusCode::OK);
         client
-            .put("/shares/docs/entries/new.txt")
-            .bearer(&alice)
-            .body("application/octet-stream", "data")
-            .send()
-            .await
-            .assert_status(StatusCode::FORBIDDEN);
-        client
             .delete("/shares/docs/entries/keep.txt")
             .bearer(&alice)
             .send()
             .await
             .assert_status(StatusCode::FORBIDDEN);
-        assert!(!dir.path().join("new.txt").exists());
         assert!(dir.path().join("keep.txt").exists());
         client.assert_conformance();
     }
@@ -1285,113 +1055,6 @@ mod tests {
             .assert_status(StatusCode::FORBIDDEN);
     }
 
-    // ---- Uploads ----
-
-    #[tokio::test]
-    async fn test_upload_creates_then_replaces() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = alice(one_share("rw", dir.path()));
-        client
-            .put("/shares/rw/entries/new_file.txt")
-            .body("application/octet-stream", "hello")
-            .send()
-            .await
-            .assert_status(StatusCode::CREATED);
-        assert_eq!(
-            std::fs::read(dir.path().join("new_file.txt")).unwrap(),
-            b"hello"
-        );
-        client
-            .put("/shares/rw/entries/new_file.txt")
-            .body("application/octet-stream", "new content")
-            .send()
-            .await
-            .assert_status(StatusCode::NO_CONTENT);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("new_file.txt")).unwrap(),
-            "new content"
-        );
-        // Missing parents are created.
-        client
-            .put("/shares/rw/entries/a%2Fb%2Fc.txt")
-            .body("application/octet-stream", "deep")
-            .send()
-            .await
-            .assert_status(StatusCode::CREATED);
-        assert_eq!(
-            std::fs::read(dir.path().join("a/b/c.txt")).unwrap(),
-            b"deep"
-        );
-        client.assert_conformance();
-    }
-
-    #[tokio::test]
-    async fn test_upload_refusals() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("dir")).unwrap();
-        let client = alice(one_share("limited", dir.path()));
-
-        client
-            .put("/shares/limited/entries/dir")
-            .body("application/octet-stream", "x")
-            .send()
-            .await
-            .assert_status(StatusCode::CONFLICT);
-        client
-            .put("/shares/limited/entries/sub%2F..")
-            .body("application/octet-stream", "x")
-            .send()
-            .await
-            .assert_status(StatusCode::BAD_REQUEST);
-        client
-            .put("/shares/limited/entries/file.txt")
-            .body("text/plain", "x")
-            .send()
-            .await
-            .assert_status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert!(!dir.path().join("file.txt").exists());
-        client.assert_conformance();
-    }
-
-    /// A name the name policy refuses is never created, as a file or as a
-    /// missing parent directory.
-    #[tokio::test]
-    async fn test_upload_refuses_names_the_policy_refuses() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = alice(one_share("rw", dir.path()));
-        let long = "a".repeat(256);
-        for uri in [
-            format!("/shares/rw/entries/{long}"),
-            format!("/shares/rw/entries/{long}%2Ffile.txt"),
-            "/shares/rw/entries/a%00b".to_string(),
-            "/shares/rw/entries/sub%2Fa%00b%2Ffile.txt".to_string(),
-        ] {
-            client
-                .put(&uri)
-                .body("application/octet-stream", "x")
-                .send()
-                .await
-                .assert_status(StatusCode::BAD_REQUEST);
-        }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        client.assert_conformance();
-    }
-
-    /// The server-wide cap applies before any share is consulted.
-    #[tokio::test]
-    async fn test_upload_over_the_server_cap_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = client_as(one_share("rw", dir.path()), Some("alice"), 4);
-        client
-            .put("/shares/rw/entries/file.txt")
-            .body("application/octet-stream", "hello")
-            .send()
-            .await
-            .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(!dir.path().join("file.txt").exists());
-        client.assert_conformance();
-    }
-
     // ---- Deletes ----
 
     #[tokio::test]
@@ -1433,53 +1096,11 @@ mod tests {
         let client = alice(one_share("s", &fx.share));
         let request = match method {
             "GET" => client.get(uri),
-            "PUT" => client.put(uri),
             _ => client.delete(uri),
-        };
-        let request = if method == "PUT" {
-            request.body("application/octet-stream", "payload")
-        } else {
-            request
         };
         let status = request.send().await.status();
         client.assert_conformance();
         status
-    }
-
-    #[tokio::test]
-    async fn test_upload_through_escaping_dir_symlink_creates_nothing_outside() {
-        let fx = crate::path_props::Fixture::new();
-        let before = crate::path_props::snapshot(&fx.outside);
-        let status = send_to_fixture(&fx, "PUT", "/shares/s/entries/escape%2Fnewdir%2Fx").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(crate::path_props::snapshot(&fx.outside), before);
-    }
-
-    #[tokio::test]
-    async fn test_upload_through_escaping_file_symlink_denied() {
-        for name in ["escape_file", "dangling", "inner_link"] {
-            let fx = crate::path_props::Fixture::new();
-            let outside = crate::path_props::snapshot(&fx.outside);
-            let share = crate::path_props::snapshot(&fx.share);
-            let uri = format!("/shares/s/entries/{name}");
-            let status = send_to_fixture(&fx, "PUT", &uri).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{name}");
-            assert_eq!(crate::path_props::snapshot(&fx.outside), outside);
-            assert_eq!(crate::path_props::snapshot(&fx.share), share);
-        }
-    }
-
-    /// A directory symlink earlier in the path is followed where it stays
-    /// inside the share: only the entry addressed must not be a symlink.
-    #[tokio::test]
-    async fn test_upload_through_inside_dir_symlink_stays_inside() {
-        let fx = crate::path_props::Fixture::new();
-        let status = send_to_fixture(&fx, "PUT", "/shares/s/entries/inner_link%2Fup.txt").await;
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(
-            std::fs::read(fx.share.join("sub/up.txt")).unwrap(),
-            b"payload"
-        );
     }
 
     #[tokio::test]
@@ -1541,43 +1162,13 @@ mod tests {
     // ---- Property tests: path parsing and resolution ----
 
     mod path_properties {
-        use std::path::{Component, Path, PathBuf};
-
         use proptest::prelude::*;
 
         use super::*;
         use crate::path_props::{
-            Fixture, OUTSIDE_CONTENT, OUTSIDE_NAME, UriSpelling, decoded_path, encode_uri_path,
-            segments, snapshot, uri_spelling,
+            Fixture, OUTSIDE_CONTENT, OUTSIDE_NAME, UriSpelling, encode_uri_path, segments,
+            snapshot, uri_spelling,
         };
-
-        /// Reference model of `normalize_path(base.join(file_path))`: split on
-        /// `/` only, drop empty and `.` segments, pop on `..` but never above
-        /// the root, and restart from the root on an absolute `file_path`.
-        fn model_normalize(base: &Path, file_path: &str) -> PathBuf {
-            let mut stack: Vec<String> = base
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect();
-            if file_path.starts_with('/') {
-                stack.clear();
-            }
-            for seg in file_path.split('/') {
-                match seg {
-                    "" | "." => {}
-                    ".." => {
-                        stack.pop();
-                    }
-                    s => stack.push(s.to_string()),
-                }
-            }
-            let mut out = PathBuf::from("/");
-            out.extend(stack);
-            out
-        }
 
         /// The same spelling with every separator encoded: one path
         /// parameter carries the whole share-relative path, so a literal `/`
@@ -1600,53 +1191,14 @@ mod tests {
                 ..ProptestConfig::default()
             })]
 
-            /// `normalize_path` matches the reference model: it resolves dot
-            /// segments lexically, never climbs above `/`, and does not decode
-            /// percent-escapes, so a literal `%2F` stays inside one name.
-            #[test]
-            fn normalize_path_matches_model(segs in segments(), spelling in uri_spelling()) {
-                let base = Path::new("/srv/share");
-                let file_path = decoded_path(&segs, &spelling);
-                let got = normalize_path(&base.join(&file_path));
-                prop_assert_eq!(got, model_normalize(base, &file_path));
-            }
-
-            /// The output holds no `.` or `..` component, so a `starts_with`
-            /// check on it cannot be fooled by a dot segment, and
-            /// normalizing twice changes nothing.
-            #[test]
-            fn normalize_path_is_dot_free_and_idempotent(
-                segs in segments(),
-                spelling in uri_spelling(),
-            ) {
-                let file_path = decoded_path(&segs, &spelling);
-                let once = normalize_path(&Path::new("/srv/share").join(&file_path));
-                prop_assert!(
-                    once.components()
-                        .all(|c| matches!(c, Component::RootDir | Component::Normal(_))),
-                    "dot component left in {:?}", once
-                );
-                prop_assert_eq!(normalize_path(&once), once);
-            }
-        }
-
-        proptest! {
-            #![proptest_config(ProptestConfig {
-                cases: 512,
-                failure_persistence: None,
-                ..ProptestConfig::default()
-            })]
-
             /// Whatever path a writer sends, with any spelling of separators
-            /// and dots: nothing outside the share is read, written, created, or
-            /// deleted;
-            /// a request that fails leaves the share as it was (uploads aside,
-            /// which may create parent directories inside the share); the share
-            /// root survives every delete; and every response is one the API
+            /// and dots: nothing outside the share is read or deleted; a
+            /// request that fails leaves the share as it was; the share root
+            /// survives every delete; and every response is one the API
             /// document declares.
             #[test]
             fn requests_never_escape_the_share(
-                method in 0u8..4,
+                method in 0u8..3,
                 segs in segments(),
                 spelling in uri_spelling(),
             ) {
@@ -1665,13 +1217,6 @@ mod tests {
                         let response = match method {
                             0 => client.get(&format!("/shares/s/entries/{encoded}")).send().await,
                             1 => client.get(&format!("/shares/s/listing/{encoded}")).send().await,
-                            2 => {
-                                client
-                                    .put(&format!("/shares/s/entries/{encoded}"))
-                                    .body("application/octet-stream", "payload")
-                                    .send()
-                                    .await
-                            }
                             _ => client.delete(&format!("/shares/s/entries/{encoded}")).send().await,
                         };
                         (response.status(), String::from_utf8_lossy(response.bytes()).into_owned())
@@ -1691,14 +1236,6 @@ mod tests {
                 }
                 match method {
                     0 | 1 => prop_assert_eq!(snapshot(&fx.share), share_before, "read changed the share"),
-                    2 => {
-                        if status.is_success() {
-                            prop_assert!(
-                                snapshot(&fx.share).values().any(|v| v == "file:payload"),
-                                "upload reported {} but wrote nothing in the share", status
-                            );
-                        }
-                    }
                     _ => {
                         if !status.is_success() {
                             prop_assert_eq!(

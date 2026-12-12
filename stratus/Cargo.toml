@@ -29,6 +29,8 @@ dashmap = "6"
 dotenvy = "0.15.7"
 eyre.workspace = true
 futures = "0.3"
+# Reads a ranged write's body a frame at a time.
+http-body-util = "0.1"
 # Verifies the identity provider's ID tokens. Asymmetric algorithms only;
 # the backend is the one rustls uses.
 jsonwebtoken = { version = "12", default-features = false, features = [
@@ -68,7 +70,6 @@ unicode-normalization = "0.1.26"
 url = "2"
 
 [dev-dependencies]
-http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 kynos = { git = "https://github.com/getkono/kynos", rev = "c719ba51fc4a242ed96fddecdd83d69de8119811", default-features = false, features = [

@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::{Result, eyre};
-use kynos::middleware::limits::body_size::BodySize;
 use kynos::openapi::Info;
 use kynos::prelude::*;
 use kynos::router::sealed::Sealed;
@@ -146,7 +145,12 @@ async fn health(Inject(probe): Inject<HealthProbe>) -> Health {
 ///
 /// The API document is this router's description, so everything that shapes
 /// it is fixed here or in `middleware`; configuration only tunes values.
-pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Result<Sealed<App>> {
+///
+/// No `BodySize` limit covers the write operations: one would read a chunked
+/// body whole before the handler checked who may write it. A ranged write
+/// holds its body to the range it declares as the body arrives, and the
+/// largest range is the shares' own setting (`ShareState::max_range`).
+pub fn router(middleware: &middleware::MiddlewareConfig) -> Result<Sealed<App>> {
     let stack = middleware::Stack::new(middleware)
         .map_err(|e| eyre!("Failed to build the interceptors: {e}"))?;
     let router = middleware::observe(Router::<App>::new(), middleware)
@@ -179,18 +183,14 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
             shares::nodes::leases::acquire_lease,
             shares::nodes::leases::renew_lease,
             shares::nodes::leases::release_lease,
+            shares::nodes::writes::create_child,
+            shares::nodes::writes::write_range,
+            shares::nodes::writes::get_journal,
+            shares::nodes::writes::commit_write,
             shares::list_grants,
             shares::set_grant,
             shares::revoke_grant,
-        ])
-        // The guard first, then the limit: a caller without a token is
-        // refused from the head, before the limit buffers the body.
-        .group(
-            Group::new("/")
-                .guard_first()
-                .intercept(BodySize::new(max_upload))
-                .mount(kynos::routes![shares::put_entry]),
-        );
+        ]);
     Ok(router.seal())
 }
 
@@ -363,10 +363,11 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         &logging_config,
         &server_settings.server_name,
     );
-    let app = App::new(&shares, metrics_handle, auth);
+    let mut app = App::new(&shares, metrics_handle, auth);
+    app.shares.max_range = network_config.max_request_size;
     // Held while the server runs: the change feeds stop when it is dropped.
     let _watching = shares::nodes::feed::watch(&app.shares);
-    let service = router(&middleware_config, network_config.max_request_size)?
+    let service = router(&middleware_config)?
         .build(app)
         .map_err(|e| eyre!("Failed to build the service: {e}"))?;
 
@@ -571,11 +572,7 @@ mod tests {
 
     /// The router the default configuration builds.
     fn default_router() -> Sealed<App> {
-        router(
-            &MiddlewareConfig::default(),
-            config::NetworkConfig::default().max_request_size,
-        )
-        .unwrap()
+        router(&MiddlewareConfig::default()).unwrap()
     }
 
     #[test]
@@ -650,7 +647,7 @@ mod tests {
             access_log_enabled: true,
         };
         let default = default_router().openapi().unwrap().to_canonical_json();
-        let tuned = router(&tuned, 1)
+        let tuned = router(&tuned)
             .unwrap()
             .openapi()
             .unwrap()
@@ -734,10 +731,7 @@ mod tests {
             rate_limit_burst: 0,
             ..MiddlewareConfig::default()
         };
-        let service = router(&cfg, 1024)
-            .unwrap()
-            .build(app(HashMap::new()))
-            .unwrap();
+        let service = router(&cfg).unwrap().build(app(HashMap::new())).unwrap();
         let client = TestClient::new(service);
         client
             .get("/health")
@@ -852,6 +846,11 @@ mod tests {
 
         /// Serve `shares`, with an administrator signed in.
         async fn start_with(shares: HashMap<String, config::Share>) -> Self {
+            Self::start_app(app(shares)).await
+        }
+
+        /// Serve `app`, with an administrator signed in.
+        async fn start_app(app: App) -> Self {
             let dir = tempfile::tempdir().unwrap();
             write_certificate(dir.path());
             let tls_config = config::TlsConfig {
@@ -865,7 +864,6 @@ mod tests {
                 &config::NetworkConfig::default(),
             )
             .unwrap();
-            let app = app(shares);
             // An administrator, who may use every share without a grant.
             let token = app.auth.sign_in_as("alice", &["admins"]);
             let service = default_router().build(app).unwrap();

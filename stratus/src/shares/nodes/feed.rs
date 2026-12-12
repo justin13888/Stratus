@@ -432,7 +432,7 @@ mod tests {
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
         let watching = watched.then(|| watch(&app.shares));
         let feeds = app.shares.feeds.clone();
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         let client = TestClient::new(router.build(app).unwrap())
             .with_default_header("authorization", &format!("Bearer {token}"));
         (client, watching, feeds)
@@ -620,10 +620,7 @@ mod tests {
         for home in ["alice", "bob", "carol"] {
             std::fs::create_dir(homes.path().join(home)).unwrap();
         }
-        let share = config::Share {
-            path: homes.path().to_path_buf(),
-            homes: true,
-        };
+        let share = crate::test_utils::homes_at(homes.path());
         let relayed = relayed("home", share);
         let alice_root = relayed
             .store
@@ -661,10 +658,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_rescan_resets_every_subscribed_tree() {
         let homes = tempfile::tempdir().unwrap();
-        let share = config::Share {
-            path: homes.path().to_path_buf(),
-            homes: true,
-        };
+        let share = crate::test_utils::homes_at(homes.path());
         let relayed = relayed("home", share);
         let mut alice = relayed.feed.subscribe("home/alice");
         let mut bob = relayed.feed.subscribe("home/bob");
@@ -677,10 +671,7 @@ mod tests {
 
     #[test]
     fn test_trees_are_the_share_or_each_home_touched() {
-        let share = config::Share {
-            path: "/srv/homes".into(),
-            homes: true,
-        };
+        let share = crate::test_utils::homes_at("/srv/homes");
         let event = |paths: &[&str]| {
             paths
                 .iter()

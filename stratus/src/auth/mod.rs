@@ -682,7 +682,7 @@ mod tests {
             crate::metrics::MetricsHandle::detached(),
             auth,
         );
-        let router = crate::router(&crate::middleware::MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&crate::middleware::MiddlewareConfig::default()).unwrap();
         TestClient::new(router.build(app).unwrap())
     }
 
@@ -821,7 +821,7 @@ mod tests {
     /// operation's 429 is the rate limit alone.
     #[test]
     fn test_only_starting_a_sign_in_documents_too_many_sign_ins() {
-        let router = crate::router(&crate::middleware::MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&crate::middleware::MiddlewareConfig::default()).unwrap();
         let document: serde_json::Value =
             serde_json::from_str(&router.openapi().unwrap().to_canonical_json().unwrap()).unwrap();
         let mut documenting = Vec::new();

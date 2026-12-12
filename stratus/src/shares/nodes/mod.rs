@@ -16,10 +16,13 @@
 //!
 //! Every response describing an entry carries the share's epoch and the
 //! entry's version, which changes whenever its contents or metadata do.
+//!
+//! Entries are created, and files written, through `writes`.
 
 pub mod feed;
 pub mod index;
 pub mod leases;
+pub mod writes;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -296,6 +299,8 @@ struct Share {
     /// What the node index keys this share's entries by ([`index_key`]).
     key: String,
     path: PathBuf,
+    /// Where the share's write journals are kept.
+    journals: PathBuf,
     store: Arc<Store>,
 }
 
@@ -340,6 +345,7 @@ impl Share {
             name: name.to_string(),
             key: index_key(state, name, &share.path),
             path: share.path,
+            journals: share.journals,
             store: state.store.clone(),
         })
     }
@@ -593,7 +599,7 @@ mod tests {
             .unwrap();
         }
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         TestClient::new(router.build(app).unwrap())
             .with_default_header("authorization", &format!("Bearer {token}"))
     }
@@ -934,16 +940,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shares = HashMap::from([(
             config::HOME_SHARE.to_string(),
-            config::Share {
-                path: dir.path().to_path_buf(),
-                homes: true,
-            },
+            crate::test_utils::homes_at(dir.path()),
         )]);
         let auth = crate::auth::testing::service(None, None);
         let alice = auth.sign_in_as("alice", &[]);
         let bob = auth.sign_in_as("bob", &[]);
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         let client = TestClient::new(router.build(app).unwrap());
         let get_as = |token: &str, uri: String| {
             let request = client.get(&uri).bearer(token);

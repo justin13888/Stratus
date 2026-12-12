@@ -335,7 +335,7 @@ mod tests {
             crate::metrics::MetricsHandle::detached(),
             auth.clone(),
         );
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         Server {
             _dir: dir,
             auth,
@@ -636,10 +636,7 @@ mod tests {
             )
         };
 
-        let homes = Share {
-            path: workdir.path().to_path_buf(),
-            homes: true,
-        };
+        let homes = crate::test_utils::homes_at(workdir.path());
         assert!(set(&HashMap::from([(HOME_SHARE.to_string(), homes)])).is_err());
         let store = Store::open(&workdir.path().join(FILE_NAME)).unwrap();
         assert!(
