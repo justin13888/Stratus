@@ -220,6 +220,22 @@ mod tests {
         }
     }
 
+    /// Held by every test that runs `reconcile_and_log`, so none runs while
+    /// another captures its logs.
+    ///
+    /// tracing caches each callsite's interest process-wide. A callsite first
+    /// hit on a thread with no subscriber, as on the threads `at_startup`
+    /// spawns, can cache `never` while `logged`'s scoped subscriber is being
+    /// installed, and that subscriber then misses the callsite's events.
+    static RECONCILE_AND_LOG: Mutex<()> = Mutex::new(());
+
+    /// Take [`RECONCILE_AND_LOG`], even from a test that panicked holding it.
+    fn serialised() -> std::sync::MutexGuard<'static, ()> {
+        RECONCILE_AND_LOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// What `reconcile_and_log` logs for the volume at `root`.
     fn logged(root: &Path) -> String {
         let logs = Logs::default();
@@ -254,6 +270,7 @@ mod tests {
             ),
         ]);
 
+        let _serialised = serialised();
         let handles = at_startup(&volumes);
         assert_eq!(handles.len(), 2);
         for handle in handles {
@@ -269,6 +286,7 @@ mod tests {
     /// findings on one not adopted as warnings with a pointer to adoption.
     #[test]
     fn startup_logs_what_it_finds() {
+        let _serialised = serialised();
         let (_dir, adopted, fresh) = adopted_and_fresh();
 
         let logs = logged(&adopted);
