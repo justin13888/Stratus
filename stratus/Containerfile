@@ -44,6 +44,7 @@ WORKDIR /app
 
 EXPOSE 8443
 
-# `stratus` serves; `stratus adopt [--dry-run]` and `stratus reconcile` are
-# the other commands.
+# `stratus` serves; `stratus adopt [--dry-run]`, `stratus reconcile`,
+# `stratus grants ...` and `stratus health`, the healthcheck probe, are the
+# other commands.
 ENTRYPOINT ["/usr/local/bin/stratus"]

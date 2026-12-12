@@ -3,9 +3,6 @@ services:
     build:
       context: .
       dockerfile: stratus/Containerfile
-    environment:
-      # Override default port if needed
-      PORT: 8443
     ports:
       # Map host port to container port
       # Format: "host_port:container_port"
@@ -13,20 +10,15 @@ services:
       - "8443:8443"
     volumes:
       # Mount your config file to customize the server port
-      # The port in config.toml should match the PORT env variable
+      # The container port mapped above should match the port in config.toml
       - ./stratus/config.toml:/app/config.toml:ro
       - ./stratus/cert.pem:/app/cert.pem:ro
       - ./stratus/key.pem:/app/key.pem:ro
       - ./stratus/test:/app/test:ro
     healthcheck:
-      # Healthcheck that respects the PORT environment variable
-      test:
-        [
-          "CMD",
-          "sh",
-          "-c",
-          "curl -f -k https://localhost:$$PORT/health || exit 1",
-        ]
+      # The image has no shell or HTTP client: the binary probes /health on
+      # the address and port config.toml names, over HTTP/2 and TLS.
+      test: ["CMD", "/usr/local/bin/stratus", "health"]
       interval: 30s
       timeout: 3s
       start_period: 5s
