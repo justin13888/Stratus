@@ -260,12 +260,14 @@ mod tests {
                 "adopted".to_string(),
                 VolumeConfig {
                     path: adopted.clone(),
+                    homes: None,
                 },
             ),
             (
                 "fresh".to_string(),
                 VolumeConfig {
                     path: fresh.clone(),
+                    homes: None,
                 },
             ),
         ]);

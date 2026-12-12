@@ -7,6 +7,10 @@
 //! administrator holds `manage` on every share. A share with no grant
 //! matching the caller is not theirs to see at all.
 //!
+//! The home share ([`HOME_SHARE`]) is the one exception: it takes no grants,
+//! and serves every signed-in user their own home and nothing else, with
+//! `write` on it. An administrator holds no more there than anyone.
+//!
 //! The configuration grants nothing, and there is no guest or anonymous
 //! access: a caller without a valid access token never reaches this check,
 //! because the share operations' guard refuses them with 401.
@@ -22,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::auth::User;
+use crate::config::HOME_SHARE;
 use crate::db::{DbError, Store};
 
 /// A level of access to a share, lowest first.
@@ -434,6 +439,11 @@ pub fn set(
     access: Access,
     now: i64,
 ) -> Result<(Grant, Option<Access>), GrantError> {
+    if share == HOME_SHARE {
+        return Err(GrantError::BadTarget(format!(
+            "the `{HOME_SHARE}` share serves each user their own home and takes no grants"
+        )));
+    }
     let Found {
         existing,
         user_id,
@@ -758,6 +768,30 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(result, Err(GrantError::UnknownUser(_))));
+    }
+
+    /// The home share is each user's own: nothing can be granted on it.
+    #[test]
+    fn test_the_home_share_takes_no_grants() {
+        let (_dir, store) = store();
+        let result = change_grants(&store, |tx, audit| {
+            set(
+                tx,
+                audit,
+                &CLI,
+                HOME_SHARE,
+                &TargetName::Everyone,
+                Access::Read,
+                0,
+            )
+        })
+        .unwrap();
+        assert!(
+            matches!(result, Err(GrantError::BadTarget(_))),
+            "{result:?}"
+        );
+        let grants = store.transaction(|tx| list(tx, HOME_SHARE)).unwrap();
+        assert!(grants.is_empty());
     }
 
     /// Every change is recorded with who made it; a set that changes nothing

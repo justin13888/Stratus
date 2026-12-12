@@ -59,6 +59,16 @@ A change takes effect on the next request: grants are read from the state store 
 
 Every change to a grant, through the API or the CLI, is written to the `grant_changes` table in the same transaction as the change: when, who made it (`user ID (USERNAME)` or `cli (uid UID)`), the share, the target, and the level before and after. `stratus grants log` prints it. The server also logs each change under the `stratus::audit` target.
 
+## Homes
+
+A volume may give every user a home, with `homes = "users/{username}"` under `[volumes.NAME]`. At most one volume does. Every signed-in user then reaches their own home, and nobody else's, through the share named `home`:
+
+- The first time a user opens `home`, a home named by their current username is bound to them and its folder is created in the volume's `users` folder. The `users` folder itself must exist; one gone missing, as on an unmounted volume, is never recreated.
+- A home belongs to the account, its issuer and subject, that first opened it. It keeps its name when the identity provider renames the user, and a later account taking the same username is refused rather than given it. A folder already there under that name, such as a home carried over from Samba, goes to the first account to claim the name.
+- A username that is not one valid file name (empty, `.`, `..`, holding `/` or NUL, or over 255 bytes) gets no home.
+- The owner holds `write` on their home. `home` takes no grants, so nobody holds `manage` on it, and an administrator reaches only their own home through it.
+- No share may be named `home`, or hold, or sit inside, the homes' folder.
+
 ## What a share serves
 
 Every share operation checks the caller's grant before it touches the filesystem, then resolves the path inside the share:

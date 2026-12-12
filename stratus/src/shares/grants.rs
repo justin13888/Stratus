@@ -128,7 +128,7 @@ pub async fn list_grants(
     Inject(state): Inject<LocalShares>,
     Path(root): Path<ShareRoot>,
 ) -> Result<Json<Grants>, ShareError> {
-    authorized_share(&state, &caller.user, &root.share, Access::Manage)?;
+    authorized_share(&state, &caller.user, &root.share, Access::Manage).await?;
     let grants = state
         .store
         .transaction(|tx| authz::list(tx, &root.share))
@@ -151,7 +151,7 @@ pub async fn set_grant(
     Path(root): Path<ShareRoot>,
     Json(request): Json<GrantRequest>,
 ) -> Result<GrantSet, ShareError> {
-    authorized_share(&state, &caller.user, &root.share, Access::Manage)?;
+    authorized_share(&state, &caller.user, &root.share, Access::Manage).await?;
     let target = TargetName::parse(&request.target)?;
     let actor = actor(&caller.user);
     let now = auth.now();
@@ -176,7 +176,7 @@ pub async fn revoke_grant(
     Inject(auth): Inject<AuthService>,
     Path(path): Path<GrantPath>,
 ) -> Result<NoContent, ShareError> {
-    authorized_share(&state, &caller.user, &path.share, Access::Manage)?;
+    authorized_share(&state, &caller.user, &path.share, Access::Manage).await?;
     let actor = actor(&caller.user);
     let now = auth.now();
     authz::change_grants(&state.store, |tx, audit| {
