@@ -121,7 +121,7 @@ Stratus serves Prometheus metrics at `/metrics` on its HTTP/2 + TLS listener, an
 
 OpenID Connect is the only sign-in. A device signs in through the system browser with the authorization code flow and PKCE; once the identity provider has said who the user is, Stratus issues its own short-lived access token and a refresh token bound to the device. Users are created on first sign-in, keyed by issuer and subject; administrators are the members of a configured provider group. Every share request needs an access token. See [stratus/docs/authentication.md](stratus/docs/authentication.md).
 
-Grants live in the database rather than the configuration ([#6](https://github.com/justin13888/Stratus/issues/6)); until they land, every signed-in user may read and write every share. See [stratus/docs/authorization.md](stratus/docs/authorization.md).
+Grants live in the database rather than the configuration, and are managed through the API and `stratus grants`. A share with no grants is reachable by nobody but an administrator, and every grant change is recorded. See [stratus/docs/authorization.md](stratus/docs/authorization.md).
 
 ## Other Technologies for the Curious
 

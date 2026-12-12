@@ -40,7 +40,18 @@ pub enum ShareError {
     #[problem(status = 409, title = "Wrong kind of entry")]
     WrongKind(&'static str),
 
-    /// The filesystem failed in a way the caller cannot correct.
+    /// The grant names no one it can be given to. The detail says why.
+    #[error("{0}")]
+    #[problem(status = 400, title = "Bad grant")]
+    BadGrant(String),
+
+    /// The share has no grant with that ID.
+    #[error("the share has no such grant")]
+    #[problem(status = 404, title = "Not found")]
+    NoSuchGrant,
+
+    /// The filesystem or the state store failed in a way the caller cannot
+    /// correct.
     #[error("the server could not complete the operation")]
     #[problem(status = 500, title = "Internal error")]
     Internal,

@@ -96,38 +96,7 @@
           }
         }
       },
-      "ProblemStatus400_8b76b0a0": {
-        "content": {
-          "application/problem+json": {
-            "schema": {
-              "allOf": [
-                {
-                  "$ref": "#/components/schemas/Problem"
-                },
-                {
-                  "properties": {
-                    "type": {
-                      "const": "about:blank",
-                      "type": "string"
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        },
-        "description": "Bad Request; Bad request; Sign-in not recognised; Sign-in rejected; Session ended",
-        "headers": {
-          "Server": {
-            "description": "The configured server name.",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "ProblemStatus400_dde7444c": {
+      "ProblemStatus400_1f40581f": {
         "content": {
           "application/problem+json": {
             "schema": {
@@ -166,7 +135,38 @@
             }
           }
         },
-        "description": "Bad Request; Bad request",
+        "description": "Bad Request; Bad request; Bad grant",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemStatus400_8b76b0a0": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                {
+                  "properties": {
+                    "type": {
+                      "const": "about:blank",
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "description": "Bad Request; Bad request; Sign-in not recognised; Sign-in rejected; Session ended",
         "headers": {
           "Server": {
             "description": "The configured server name.",
@@ -968,6 +968,15 @@
       }
     },
     "schemas": {
+      "Access": {
+        "description": "A level of access to a share, lowest first.",
+        "enum": [
+          "read",
+          "write",
+          "manage"
+        ],
+        "type": "string"
+      },
       "CompleteSignIn": {
         "description": "What completing a sign-in takes: what the browser brought back to the\nredirect URI, and the device's secret.",
         "properties": {
@@ -1037,6 +1046,84 @@
           "directory"
         ],
         "type": "string"
+      },
+      "GrantInfo": {
+        "description": "A grant on a share.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/Access",
+            "description": "The access the grant gives"
+          },
+          "created_at": {
+            "description": "When the grant was made, in seconds since the Unix epoch",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "description": "The grant's ID",
+            "format": "int64",
+            "type": "integer"
+          },
+          "target": {
+            "description": "Who the grant is to: `user:NAME` (with the user's current username),\n`group:NAME`, or `everyone`",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When its access was last set, in seconds since the Unix epoch",
+            "format": "int64",
+            "type": "integer"
+          },
+          "user_id": {
+            "description": "The user's ID, for a grant to a user",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "target",
+          "access",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "GrantRequest": {
+        "description": "What setting a grant takes.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/Access",
+            "description": "The access to give them, replacing any they were granted before"
+          },
+          "target": {
+            "description": "Who to grant: `user:NAME` for the one signed-in user going by that\nusername, `group:NAME` for the members of an identity provider group,\nor `everyone` for every signed-in user",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "access"
+        ],
+        "type": "object"
+      },
+      "Grants": {
+        "description": "A share's grants.",
+        "properties": {
+          "grants": {
+            "description": "Oldest first",
+            "items": {
+              "$ref": "#/components/schemas/GrantInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "type": "object"
       },
       "HealthReport": {
         "description": "What `/health` reports.",
@@ -2268,7 +2355,7 @@
             "$ref": "#/components/responses/Status204"
           },
           "400": {
-            "$ref": "#/components/responses/ProblemStatus400_dde7444c"
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
           },
           "401": {
             "$ref": "#/components/responses/ProblemStatus401"
@@ -2633,7 +2720,7 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/ProblemStatus400_dde7444c"
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
           },
           "401": {
             "$ref": "#/components/responses/ProblemStatus401"
@@ -2934,7 +3021,7 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/ProblemStatus400_dde7444c"
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
           },
           "401": {
             "$ref": "#/components/responses/ProblemStatus401"
@@ -3009,6 +3096,486 @@
         "summary": "Uploads a file to a share, creating or replacing it."
       }
     },
+    "/shares/{share}/grants": {
+      "get": {
+        "description": "Needs `manage` on the share, which every administrator holds.",
+        "operationId": "list_grants",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Grants"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c447396c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Lists a share's grants."
+      },
+      "put": {
+        "description": "Needs `manage` on the share, which every administrator holds. The change\nis recorded with who made it.",
+        "operationId": "set_grant",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantInfo"
+                }
+              }
+            },
+            "description": "the grant was replaced",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantInfo"
+                }
+              }
+            },
+            "description": "the grant was created",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409"
+          },
+          "413": {
+            "$ref": "#/components/responses/ProblemStatus413"
+          },
+          "415": {
+            "$ref": "#/components/responses/ProblemStatus415"
+          },
+          "422": {
+            "$ref": "#/components/responses/ProblemStatus422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c447396c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Grants a user, a group, or every signed-in user access to a share, replacing any access the share granted them before."
+      }
+    },
+    "/shares/{share}/grants/{id}": {
+      "delete": {
+        "description": "Needs `manage` on the share, which every administrator holds. The change\nis recorded with who made it.",
+        "operationId": "revoke_grant",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The grant's ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "$ref": "#/components/responses/Status204"
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c447396c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Revokes a grant on a share."
+      }
+    },
     "/shares/{share}/listing": {
       "get": {
         "operationId": "list_share_root",
@@ -3028,7 +3595,7 @@
             "$ref": "#/components/responses/ListingStatus200"
           },
           "400": {
-            "$ref": "#/components/responses/ProblemStatus400_dde7444c"
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
           },
           "401": {
             "$ref": "#/components/responses/ProblemStatus401"
@@ -3094,7 +3661,7 @@
             "$ref": "#/components/responses/ListingStatus200"
           },
           "400": {
-            "$ref": "#/components/responses/ProblemStatus400_dde7444c"
+            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
           },
           "401": {
             "$ref": "#/components/responses/ProblemStatus401"

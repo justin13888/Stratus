@@ -15,18 +15,22 @@ use kynos::extract::body::binary::Binary;
 use kynos::http::media::OctetStream;
 use kynos::prelude::*;
 use kynos::response::range::served::{Conditions, Delivery};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::auth::{AccessToken, User};
 use crate::config::Share;
 use crate::errors::{ShareError, VfsError};
 use crate::vfs::backend::LocalFs;
 use crate::vfs::{Vfs, VfsMetadata};
+use authz::Access;
 
-mod authz;
+pub mod authz;
 mod directory;
 mod file;
+pub mod grants;
 mod state;
+
+pub use grants::{list_grants, revoke_grant, set_grant};
 
 /// The share state handlers are given: shares on the local filesystem.
 pub type LocalShares = ShareState<LocalFs>;
@@ -157,26 +161,51 @@ fn record_share_request<V: Vfs>(
     }
 }
 
-/// Look up a share and check the caller holds `permission` on it.
+/// Look up a share and check the caller holds `required` on it.
+///
+/// A share the caller holds no grant on answers exactly as a share that does
+/// not exist, so its name is not revealed; one they may read but not do
+/// `required` on answers 403.
 fn authorized_share<'a, V: Vfs>(
     state: &'a ShareState<V>,
     user: &User,
     share_name: &str,
-    permission: authz::Permission,
+    required: Access,
 ) -> Result<&'a Share, ShareError> {
-    let share = state.shares.get(share_name).ok_or_else(|| {
+    let not_found = || ShareError::NotFound(share_name.to_string());
+    let Some(share) = state.shares.get(share_name) else {
         warn!("Share '{}' not found", share_name);
-        ShareError::NotFound(share_name.to_string())
-    })?;
+        return Err(not_found());
+    };
 
-    if !authz::check_permission(user, permission) {
-        warn!(
-            "User {:?} denied {:?} access to share '{}'",
-            user.username, permission, share_name
-        );
-        return Err(ShareError::Forbidden("access to the share is denied"));
+    let held = state
+        .store
+        .transaction(|tx| authz::access(tx, user, share_name))
+        .map_err(|e| {
+            error!("Failed to read the grants on share '{}': {}", share_name, e);
+            ShareError::Internal
+        })?;
+    match held {
+        None => {
+            warn!(
+                "User {:?} holds no grant on share '{}'",
+                user.username, share_name
+            );
+            Err(not_found())
+        }
+        Some(held) if held < required => {
+            warn!(
+                "User {:?} holds {} on share '{}', not {}",
+                user.username, held, share_name, required
+            );
+            Err(ShareError::Forbidden(match required {
+                Access::Read => "the share does not grant you read access",
+                Access::Write => "the share does not grant you write access",
+                Access::Manage => "the share does not grant you manage access",
+            }))
+        }
+        Some(_) => Ok(share),
     }
-    Ok(share)
 }
 
 /// The share root with every symlink in it resolved.
@@ -248,7 +277,7 @@ async fn list<V: Vfs>(
     file_path: &str,
 ) -> Result<Listing, ShareError> {
     debug!("Listing share '{}' path '{}'", share_name, file_path);
-    let share = authorized_share(state, user, share_name, authz::Permission::Read)?;
+    let share = authorized_share(state, user, share_name, Access::Read)?;
 
     let start = std::time::Instant::now();
     let resolved = resolve_existing(&state.vfs, share, file_path).await?;
@@ -271,7 +300,7 @@ async fn read<V: Vfs>(
     conditions: &Conditions,
 ) -> Result<(u64, Delivery<AnyMedia>), ShareError> {
     debug!("Serving share '{}' path '{}'", share_name, file_path);
-    let share = authorized_share(state, user, share_name, authz::Permission::Read)?;
+    let share = authorized_share(state, user, share_name, Access::Read)?;
 
     let start = std::time::Instant::now();
     let resolved = resolve_existing(&state.vfs, share, file_path).await?;
@@ -312,7 +341,7 @@ async fn upload<V: Vfs>(
     file_path: &str,
     body: &[u8],
 ) -> Result<Uploaded, ShareError> {
-    let share = authorized_share(state, user, share_name, authz::Permission::Write)?;
+    let share = authorized_share(state, user, share_name, Access::Write)?;
 
     let canonical_share_path = canonical_root(&state.vfs, share).await?;
 
@@ -430,7 +459,7 @@ async fn delete<V: Vfs>(
     share_name: &str,
     file_path: &str,
 ) -> Result<(), ShareError> {
-    let share = authorized_share(state, user, share_name, authz::Permission::Write)?;
+    let share = authorized_share(state, user, share_name, Access::Write)?;
 
     // Only plain names may address what is deleted. A `.` or `..` segment can
     // name the share root itself, and a trailing `/` makes `metadata` follow a
@@ -519,8 +548,9 @@ mod tests {
     use crate::middleware::MiddlewareConfig;
     use crate::test_utils::share_at;
 
-    /// A client of a server with a user `username` signed in, sending their
-    /// access token on every request, or no token where `username` is none.
+    /// A client of a server with a user `username` signed in and granted
+    /// write on every share, sending their access token on every request, or
+    /// no token where `username` is none.
     fn client_as(
         shares: HashMap<String, Share>,
         username: Option<&str>,
@@ -528,12 +558,63 @@ mod tests {
     ) -> TestClient<crate::App> {
         let auth = crate::auth::testing::service(None, None);
         let token = username.map(|username| auth.sign_in_as(username, &[]));
+        if let Some(username) = username {
+            for share in shares.keys() {
+                grant(&auth, share, &format!("user:{username}"), Access::Write);
+            }
+        }
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
         let router = crate::router(&MiddlewareConfig::default(), max_upload).unwrap();
         let client = TestClient::new(router.build(app).unwrap());
         match token {
             Some(token) => client.with_default_header("authorization", &format!("Bearer {token}")),
             None => client,
+        }
+    }
+
+    /// Give `target` `access` on `share`, as the admin CLI would.
+    fn grant(auth: &crate::auth::AuthService, share: &str, target: &str, access: Access) {
+        let target = authz::TargetName::parse(target).unwrap();
+        auth.store()
+            .transaction(|tx| {
+                authz::within(authz::set(
+                    tx,
+                    &authz::Actor::Cli { uid: 0 },
+                    share,
+                    &target,
+                    access,
+                    0,
+                ))
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A server over `shares` with no grants, and a client for it that
+    /// signs in as each user it is asked for.
+    struct Server {
+        auth: crate::auth::AuthService,
+        client: TestClient<crate::App>,
+    }
+
+    impl Server {
+        fn new(shares: HashMap<String, Share>) -> Self {
+            let auth = crate::auth::testing::service(None, None);
+            let app = crate::App::new(
+                &shares,
+                crate::metrics::MetricsHandle::detached(),
+                auth.clone(),
+            );
+            let router = crate::router(&MiddlewareConfig::default(), 1024 * 1024).unwrap();
+            Self {
+                auth,
+                client: TestClient::new(router.build(app).unwrap()),
+            }
+        }
+
+        /// The access token of `username`, signed in with `groups`.
+        fn sign_in(&self, username: &str, groups: &[&str]) -> String {
+            self.auth.sign_in_as(username, groups)
         }
     }
 
@@ -673,6 +754,155 @@ mod tests {
         .await
         .expect("the server waited for the body");
         response.assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    // ---- Grants ----
+
+    /// A share with no grants answers 404 to a signed-in user, exactly as a
+    /// share that does not exist, for every operation; an administrator
+    /// still reaches it.
+    #[tokio::test]
+    async fn test_share_without_grants_is_not_found_but_to_admins() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "data").unwrap();
+        let server = Server::new(one_share("private", dir.path()));
+        let alice = server.sign_in("alice", &["staff"]);
+        let root = server.sign_in("root", &["admins"]);
+        let client = &server.client;
+
+        let unknown = client
+            .get("/shares/noexist/listing")
+            .bearer(&alice)
+            .send()
+            .await;
+        unknown.assert_status(StatusCode::NOT_FOUND);
+        let hidden = client
+            .get("/shares/private/listing")
+            .bearer(&alice)
+            .send()
+            .await;
+        hidden.assert_status(StatusCode::NOT_FOUND);
+        assert_eq!(
+            hidden.text().replace("private", "noexist"),
+            unknown.text(),
+            "an ungranted share is told apart from an unknown one"
+        );
+        client
+            .get("/shares/private/entries/secret.txt")
+            .bearer(&alice)
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        client
+            .put("/shares/private/entries/new.txt")
+            .bearer(&alice)
+            .body("application/octet-stream", "data")
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        client
+            .delete("/shares/private/entries/secret.txt")
+            .bearer(&alice)
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        assert!(!dir.path().join("new.txt").exists());
+        assert!(dir.path().join("secret.txt").exists());
+
+        let as_admin = client
+            .get("/shares/private/entries/secret.txt")
+            .bearer(&root)
+            .send()
+            .await;
+        as_admin.assert_status(StatusCode::OK);
+        assert_eq!(as_admin.text(), "data");
+        client
+            .put("/shares/private/entries/new.txt")
+            .bearer(&root)
+            .body("application/octet-stream", "data")
+            .send()
+            .await
+            .assert_status(StatusCode::CREATED);
+        client.assert_conformance();
+    }
+
+    /// Read lets a caller list and download, and nothing more.
+    #[tokio::test]
+    async fn test_read_grant_reads_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "kept").unwrap();
+        let server = Server::new(one_share("docs", dir.path()));
+        let alice = server.sign_in("alice", &[]);
+        grant(&server.auth, "docs", "user:alice", Access::Read);
+        let client = &server.client;
+
+        client
+            .get("/shares/docs/listing")
+            .bearer(&alice)
+            .send()
+            .await
+            .assert_status(StatusCode::OK);
+        client
+            .get("/shares/docs/entries/keep.txt")
+            .bearer(&alice)
+            .send()
+            .await
+            .assert_status(StatusCode::OK);
+        client
+            .put("/shares/docs/entries/new.txt")
+            .bearer(&alice)
+            .body("application/octet-stream", "data")
+            .send()
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        client
+            .delete("/shares/docs/entries/keep.txt")
+            .bearer(&alice)
+            .send()
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        assert!(!dir.path().join("new.txt").exists());
+        assert!(dir.path().join("keep.txt").exists());
+        client.assert_conformance();
+    }
+
+    /// Group and everyone grants reach their members, and a revoked grant
+    /// stops working at once.
+    #[tokio::test]
+    async fn test_group_and_everyone_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(one_share("docs", dir.path()));
+        let alice = server.sign_in("alice", &["staff"]);
+        let bob = server.sign_in("bob", &[]);
+        let client = &server.client;
+        let status = |token: String| {
+            let request = client.get("/shares/docs/listing").bearer(&token);
+            async move { request.send().await.status() }
+        };
+
+        grant(&server.auth, "docs", "group:staff", Access::Read);
+        assert_eq!(status(alice.clone()).await, StatusCode::OK);
+        assert_eq!(status(bob.clone()).await, StatusCode::NOT_FOUND);
+
+        grant(&server.auth, "docs", "everyone", Access::Read);
+        assert_eq!(status(bob.clone()).await, StatusCode::OK);
+
+        server
+            .auth
+            .store()
+            .transaction(|tx| {
+                authz::within(authz::revoke_target(
+                    tx,
+                    &authz::Actor::Cli { uid: 0 },
+                    "docs",
+                    &authz::TargetName::Everyone,
+                    0,
+                ))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(status(bob).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(alice).await, StatusCode::OK);
     }
 
     // ---- Reads ----

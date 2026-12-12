@@ -45,6 +45,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_sessions.sql"),
+    include_str!("migrations/0003_grants.sql"),
 ];
 
 /// Why the state store could not do what was asked.
@@ -246,6 +247,7 @@ mod tests {
         "groups",
         "group_members",
         "grants",
+        "grant_changes",
         "sessions",
         "retired_refresh_tokens",
         "fencing_counters",
@@ -408,11 +410,64 @@ mod tests {
             [],
         );
         assert!(neither.is_err());
+        let no_user = conn.execute(
+            "INSERT INTO grants (share, target, access, created_at, updated_at)
+             VALUES ('docs', 'user', 'read', 0, 0)",
+            [],
+        );
+        assert!(no_user.is_err(), "a user grant must name a user");
+        let everyone_and_user = conn.execute(
+            "INSERT INTO grants (share, target, user_id, access, created_at, updated_at)
+             VALUES ('docs', 'everyone', 1, 'read', 0, 0)",
+            [],
+        );
+        assert!(everyone_and_user.is_err(), "a grant names one principal");
         let dangling = conn.execute(
-            "INSERT INTO grants (share, user_id, access, created_at) VALUES ('docs', 42, 'read', 0)",
+            "INSERT INTO grants (share, target, user_id, access, created_at, updated_at)
+             VALUES ('docs', 'user', 42, 'read', 0, 0)",
             [],
         );
         assert!(dangling.is_err(), "foreign keys should be enforced");
+    }
+
+    /// Version 1's grants survive the rebuild in version 3, `admin` becoming
+    /// `manage`.
+    #[test]
+    fn test_version_one_grants_survive_with_admin_as_manage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            configure(&conn).unwrap();
+            migrate(&mut conn, &MIGRATIONS[..2]).unwrap();
+            insert_user(&conn, "alice");
+            conn.execute_batch(
+                "INSERT INTO groups (name, created_at) VALUES ('staff', 0);
+                 INSERT INTO grants (share, user_id, access, created_at) VALUES ('docs', 1, 'admin', 5);
+                 INSERT INTO grants (share, group_id, access, created_at) VALUES ('docs', 1, 'read', 6);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT target, user_id, group_id, access, updated_at FROM grants ORDER BY id")
+            .unwrap();
+        type Row = (String, Option<i64>, Option<i64>, String, i64);
+        let rows: Vec<Row> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("user".to_string(), Some(1), None, "manage".to_string(), 5),
+                ("group".to_string(), None, Some(1), "read".to_string(), 6),
+            ]
+        );
     }
 
     fn count_users_at(path: &Path) -> i64 {

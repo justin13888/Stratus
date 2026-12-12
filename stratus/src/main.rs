@@ -75,7 +75,11 @@ impl App {
                 .collect(),
         ));
         Self {
-            shares: LocalShares::new(shares.clone(), vfs::backend::LocalFs::new()),
+            shares: LocalShares::new(
+                shares.clone(),
+                vfs::backend::LocalFs::new(),
+                auth.store().clone(),
+            ),
             auth,
             health,
             metrics,
@@ -165,6 +169,9 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
             shares::list_share_directory,
             shares::get_entry,
             shares::delete_entry,
+            shares::list_grants,
+            shares::set_grant,
+            shares::revoke_grant,
         ])
         // The guard first, then the limit: a caller without a token is
         // refused from the head, before the limit buffers the body.
@@ -178,7 +185,7 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
 }
 
 /// How to invoke the binary.
-const USAGE: &str = "usage: stratus [adopt [--dry-run] | reconcile]";
+const USAGE: &str = "usage: stratus [adopt [--dry-run] | reconcile | grants ...]";
 
 /// What the command line asks for. Every command reads `./config.toml`.
 #[derive(Debug, PartialEq, Eq)]
@@ -191,6 +198,9 @@ enum Command {
     /// `stratus reconcile`: repair drift on every adopted volume and report
     /// it as an error.
     Reconcile,
+    /// `stratus grants ...`: list, set or revoke a share's grants, or show
+    /// the record of changes to them, in the state store directly.
+    Grants(shares::grants::GrantsCommand),
 }
 
 /// The command the arguments after the program name ask for.
@@ -205,6 +215,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         ["adopt"] => Ok(Command::Adopt { dry_run: false }),
         ["adopt", "--dry-run"] => Ok(Command::Adopt { dry_run: true }),
         ["reconcile"] => Ok(Command::Reconcile),
+        ["grants", rest @ ..] => shares::grants::GrantsCommand::parse(rest)
+            .map(Command::Grants)
+            .ok_or_else(|| eyre!("usage: {}", shares::grants::USAGE)),
         _ => Err(eyre!("{USAGE}")),
     }
 }
@@ -222,6 +235,24 @@ async fn main() -> Result<ExitCode> {
         Command::Serve => run_server(config).await.map(|()| ExitCode::SUCCESS),
         Command::Adopt { dry_run } => Ok(exit_code(adopt::run(&config.volumes, dry_run))),
         Command::Reconcile => Ok(exit_code(adopt::reconcile::run(&config.volumes))),
+        Command::Grants(grants) => {
+            let workdir = config
+                .server
+                .workdir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("."));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            shares::grants::run_cli(
+                &grants,
+                &config.resolve_shares(),
+                &workdir,
+                rustix::process::getuid().as_raw(),
+                now,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -543,6 +574,13 @@ mod tests {
         assert_eq!(parse(&["adopt"]), Some(Command::Adopt { dry_run: false }));
         assert_eq!(parse(&["reconcile"]), Some(Command::Reconcile));
         assert_eq!(
+            parse(&["grants", "list", "docs"]),
+            Some(Command::Grants(shares::grants::GrantsCommand::List {
+                share: "docs".to_string()
+            }))
+        );
+        assert_eq!(parse(&["grants", "list"]), None);
+        assert_eq!(
             parse(&["adopt", "--dry-run"]),
             Some(Command::Adopt { dry_run: true })
         );
@@ -799,7 +837,7 @@ mod tests {
             Self::start_with(HashMap::new()).await
         }
 
-        /// Serve `shares`, with a user signed in.
+        /// Serve `shares`, with an administrator signed in.
         async fn start_with(shares: HashMap<String, config::Share>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             write_certificate(dir.path());
@@ -815,7 +853,8 @@ mod tests {
             )
             .unwrap();
             let app = app(shares);
-            let token = app.auth.sign_in_as("alice", &[]);
+            // An administrator, who may use every share without a grant.
+            let token = app.auth.sign_in_as("alice", &["admins"]);
             let service = default_router().build(app).unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let shutdown = Shutdown::on(async move {
