@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use crate::config::ShareConfig;
 use crate::errors::{ShareError, VfsError};
-use crate::vfs::Vfs;
+use crate::vfs::{Vfs, VfsMetadata};
 
 /// What a directory entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Schema, Serialize)]
@@ -106,23 +106,32 @@ async fn read_directory_entries<V: Vfs>(
             continue;
         }
 
-        let is_dir = entry.metadata.is_dir;
+        let mut metadata = entry.metadata;
 
         // Skip symlinks if not configured to follow them
-        if entry.metadata.is_symlink && !share_config.follow_symlinks {
+        if metadata.is_symlink && !share_config.follow_symlinks {
             continue;
         }
 
         // Security check: if this is a symlink and follow_symlinks is enabled,
         // verify the symlink target stays within the share boundary
-        if entry.metadata.is_symlink && share_config.follow_symlinks {
+        if metadata.is_symlink && share_config.follow_symlinks {
             let entry_path = dir_path.join(&name);
             match vfs
                 .validate_path_within_base(&entry_path, canonical_share_path)
                 .await
             {
                 Ok(true) => {
-                    // Symlink target is within bounds, allow it
+                    // A followed link is listed as what it points at, so a
+                    // link to a directory is a directory: the routes that
+                    // list and serve an entry are chosen by its kind.
+                    match target_metadata(vfs, &entry_path).await {
+                        Ok(target) => metadata = target,
+                        Err(e) => {
+                            warn!("Error resolving symlink {:?}: {}, skipping", entry_path, e);
+                            continue;
+                        }
+                    }
                 }
                 Ok(false) => {
                     // Symlink points outside the share, skip it
@@ -142,14 +151,13 @@ async fn read_directory_entries<V: Vfs>(
 
         entries.push(DirEntry {
             name,
-            kind: if is_dir {
+            kind: if metadata.is_dir {
                 EntryKind::Directory
             } else {
                 EntryKind::File
             },
-            size: entry.metadata.len,
-            modified: entry
-                .metadata
+            size: metadata.len,
+            modified: metadata
                 .modified
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs()),
@@ -164,6 +172,12 @@ async fn read_directory_entries<V: Vfs>(
     });
 
     Ok(entries)
+}
+
+/// What the symlink at `link` finally points at.
+async fn target_metadata<V: Vfs>(vfs: &V, link: &Path) -> Result<VfsMetadata, VfsError> {
+    let target = vfs.canonicalize(link).await?;
+    vfs.metadata(&target).await
 }
 
 #[cfg(test)]
@@ -230,5 +244,26 @@ mod tests {
         assert_eq!(listing.entries[0].kind, EntryKind::Directory);
         assert_eq!(listing.entries[2].kind, EntryKind::File);
         assert_eq!(listing.entries[2].size, 1);
+    }
+
+    #[tokio::test]
+    async fn test_followed_symlink_is_listed_as_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("file.txt"), "abc").unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("dir_link")).unwrap();
+        std::os::unix::fs::symlink(root.join("file.txt"), root.join("file_link")).unwrap();
+        let cfg = ShareConfigBuilder::new(&root).follow_symlinks(true).build();
+
+        let listing = list_directory(&root, &cfg, &root, &LocalFs::new())
+            .await
+            .unwrap();
+        let kind_of = |name: &str| {
+            let entry = listing.entries.iter().find(|e| e.name == name).unwrap();
+            (entry.kind, entry.size)
+        };
+        assert_eq!(kind_of("dir_link").0, EntryKind::Directory);
+        assert_eq!(kind_of("file_link"), (EntryKind::File, 3));
     }
 }
