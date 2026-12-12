@@ -17,6 +17,7 @@
 //! Every response describing an entry carries the share's epoch and the
 //! entry's version, which changes whenever its contents or metadata do.
 
+pub mod feed;
 pub mod index;
 
 use std::ffi::OsStr;
@@ -62,6 +63,12 @@ pub enum NodeError {
         #[problem(extension)]
         epoch: u64,
     },
+
+    /// The share's tree is not being watched, so its changes cannot be
+    /// streamed.
+    #[error("the share's changes cannot be streamed now")]
+    #[problem(status = 503, title = "Change feed unavailable")]
+    FeedUnavailable,
 
     /// The ID is not 32 lowercase hexadecimal digits.
     #[error("a node ID is 32 lowercase hexadecimal digits")]

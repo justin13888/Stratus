@@ -8,7 +8,7 @@ edition.workspace = true
 # or plaintext HTTP/1. Pinned to a commit rather than a release, as the roadmap
 # (#15) decided for kynos and spargen.
 kynos = { git = "https://github.com/getkono/kynos", rev = "c719ba51fc4a242ed96fddecdd83d69de8119811", default-features = false, features = [
-    "openapi31",
+    "openapi32",
     "macros",
     "server",
     "http2",

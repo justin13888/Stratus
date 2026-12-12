@@ -174,6 +174,7 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
             shares::nodes::list_children,
             shares::nodes::lookup_child,
             shares::nodes::read_content,
+            shares::nodes::feed::watch_changes,
             shares::list_grants,
             shares::set_grant,
             shares::revoke_grant,
@@ -358,8 +359,11 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         &logging_config,
         &server_settings.server_name,
     );
+    let app = App::new(&shares, metrics_handle, auth);
+    // Held while the server runs: the change feeds stop when it is dropped.
+    let _watching = shares::nodes::feed::watch(&app.shares);
     let service = router(&middleware_config, network_config.max_request_size)?
-        .build(App::new(&shares, metrics_handle, auth))
+        .build(app)
         .map_err(|e| eyre!("Failed to build the service: {e}"))?;
 
     let bind_addr = SocketAddr::from((server_settings.bind_address, server_settings.port));
