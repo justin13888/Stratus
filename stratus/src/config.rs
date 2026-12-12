@@ -849,6 +849,22 @@ mod tests {
         assert!(oidc.client_secret_file.is_some() && oidc.admin_group.is_some());
     }
 
+    /// The Kubernetes base's config parses against the schema and puts its
+    /// files where the StatefulSet mounts them.
+    #[test]
+    fn test_kubernetes_config_parses() {
+        let config: ServerConfig =
+            toml::from_str(include_str!("../../deploy/k8s/base/config.toml")).unwrap();
+        assert_eq!(
+            config.server.workdir.as_deref(),
+            Some(Path::new("/var/lib/stratus"))
+        );
+        assert!(config.tls.cert_file.starts_with("/etc/stratus/tls"));
+        assert!(config.tls.key_file.starts_with("/etc/stratus/tls"));
+        assert_eq!(config.volumes["data"].path, Path::new("/srv/stratus/data"));
+        assert_eq!(config.shares["files"].volume, "data");
+    }
+
     /// A temporary directory holding TLS files and a volume, to write
     /// configurations against.
     struct Fixture {

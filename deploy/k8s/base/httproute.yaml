@@ -1,0 +1,24 @@
+# Routes the public hostname through an existing Gateway to the Service. The
+# Gateway terminates the client's TLS and opens a new TLS connection to the
+# pod (backendtlspolicy.yaml): never h2c, never plaintext.
+#
+# GATEWAY_NAME, GATEWAY_NAMESPACE and HOSTNAME are kustomize parameters, set
+# from an overlay's stratus-params ConfigMap.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: stratus
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: GATEWAY_NAME
+      namespace: GATEWAY_NAMESPACE
+  hostnames:
+    - HOSTNAME
+  rules:
+    - backendRefs:
+        - group: ""
+          kind: Service
+          name: stratus
+          port: 8443

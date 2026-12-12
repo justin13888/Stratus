@@ -1,0 +1,17 @@
+# The Service the Gateway and Prometheus reach the pod through. It speaks
+# HTTP/2 over TLS only; there is no plaintext port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: stratus
+  labels:
+    app.kubernetes.io/name: stratus
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: stratus
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+      protocol: TCP

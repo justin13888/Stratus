@@ -1,7 +1,8 @@
 # ----------------------------------------------------
 # Chef: Setup chef image
 # ----------------------------------------------------
-FROM docker.io/rust:1.91-slim-trixie AS chef
+# The same toolchain rust-toolchain.toml pins.
+FROM docker.io/rust:1.93.1-slim-trixie AS chef
 RUN cargo install cargo-chef --locked
 WORKDIR /app
 
@@ -28,17 +29,21 @@ RUN cargo build --release
 # ----------------------------------------------------
 # Runtime stage
 # ----------------------------------------------------
-FROM docker.io/debian:trixie-slim
+# Distroless: glibc, libgcc and the CA certificates the OIDC client trusts,
+# and no shell or package manager. The `nonroot` variant runs as UID and GID
+# 65532, the service identity that owns every volume Stratus adopts.
+FROM gcr.io/distroless/cc-debian13:nonroot
 
-# Copy the binary from builder
 COPY --from=builder /app/target/release/stratus /usr/local/bin/stratus
 
-# Create non-root user
-RUN useradd -m -u 1000 -s /bin/bash appuser
-USER appuser
+# Numeric, so a runtime that refuses to run as root can verify it.
+USER 65532:65532
 
-# Set working directory
+# Every command reads ./config.toml from here.
 WORKDIR /app
 
-# Run the binary
-CMD ["stratus"]
+EXPOSE 8443
+
+# `stratus` serves; `stratus adopt [--dry-run]` and `stratus reconcile` are
+# the other commands.
+ENTRYPOINT ["/usr/local/bin/stratus"]

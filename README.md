@@ -113,6 +113,39 @@ podman build -f stratus/Containerfile -t stratus .
 podman compose up
 ```
 
+The image is distroless and runs as UID/GID 65532 with no capabilities; the binary is its entrypoint, so `podman run IMAGE adopt --dry-run` runs a command.
+
+## Kubernetes
+
+[`deploy/k8s`](deploy/k8s) deploys Stratus with kustomize: a one-replica StatefulSet, PVCs for the database, its snapshot copies and each volume, the server config as a ConfigMap, a cert-manager serving certificate, an HTTPRoute with a BackendTLSPolicy so the Gateway re-encrypts to the pod over HTTP/2 and TLS, health probes, a `ServiceMonitor`, and a daily CronJob that collects the database snapshot. The image is `ghcr.io/justin13888/stratus`.
+
+The cluster needs cert-manager, the Gateway API CRDs with `BackendTLSPolicy` (`gateway.networking.k8s.io/v1`, Gateway API v1.4 or later), a Gateway whose listener admits routes from Stratus's namespace, and the Prometheus Operator's CRDs. Stratus speaks HTTP/2 only, so the Gateway must negotiate h2 by ALPN on its TLS connection to the pod; Gateway API leaves that to the implementation, so check yours does.
+
+1. Copy `deploy/k8s/overlays/example`. Set `namespace` in its `kustomization.yaml` and the Gateway and public hostname in `params.yaml`. Replace the server config with your own (`configMapGenerator` with `behavior: replace`), and give each `[volumes.<name>]` a PVC and a mount at its path. Bind volume PVCs to the PVs that hold your files.
+2. Make every PVC owned by, or writable for, UID/GID 65532 before the pod starts: the pod runs with no capabilities and no `fsGroup`, which would rewrite every volume's modes on mount. Each share's folder must exist.
+3. Check the manifests, then apply them:
+
+   ```bash
+   mise run k8s-check   # render the example overlay and validate it with kubeconform
+   kubectl apply -k path/to/your-overlay
+   ```
+
+4. Publish the namespace's CA to the Gateway once cert-manager has issued it. Gateway API reads it from a ConfigMap; the CA lasts ten years:
+
+   ```bash
+   kubectl -n stratus create configmap stratus-backend-ca \
+     --from-literal=ca.crt="$(kubectl -n stratus get secret stratus-ca -o jsonpath='{.data.ca\.crt}' | base64 -d)"
+   ```
+
+5. Adopt each volume. Until then the server only reports what it finds:
+
+   ```bash
+   kubectl -n stratus exec stratus-0 -- stratus adopt --dry-run
+   kubectl -n stratus exec stratus-0 -- stratus adopt
+   ```
+
+The server writes a consistent snapshot of its database to `snapshots/stratus.db` on the state PVC every hour. The `stratus-db-snapshot` CronJob copies it to the `stratus-backups` PVC each night under a dated name and keeps the newest 14. It runs on the server's node, because the state PVC is ReadWriteOnce. The database holds identities, grants and trash records kept nowhere else, so replicate the backups PVC off the node.
+
 ## Monitoring
 
 Stratus serves Prometheus metrics at `/metrics` on its HTTP/2 + TLS listener, and reports whether every share is reachable at `/health`. Prometheus scrapes it with `scheme: https` (and `tls_config.insecure_skip_verify` for a self-signed certificate).

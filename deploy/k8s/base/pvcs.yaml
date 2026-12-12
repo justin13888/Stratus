@@ -1,0 +1,37 @@
+# Every claim is ReadWriteOnce and owned by UID/GID 65532, the service
+# identity. Sizes and storage classes are the cluster's to choose: patch them
+# from an overlay.
+
+# The state database (stratus.db) and its hourly snapshot.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: stratus-state
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Where the stratus-db-snapshot CronJob keeps its dated copies.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: stratus-backups
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# The volume config.toml declares as [volumes.data]. Bind it to the PV that
+# holds the files (volumeName, or a selector) to adopt existing data.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: stratus-volume-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 100Gi

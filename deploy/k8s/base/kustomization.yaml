@@ -1,0 +1,25 @@
+# Stratus on Kubernetes. Build an overlay, not this base: the base leaves the
+# namespace, the Gateway and the public hostname as placeholders that the
+# overlay's stratus-params fill in (see overlays/example).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - statefulset.yaml
+  - service.yaml
+  - pvcs.yaml
+  - certificates.yaml
+  - httproute.yaml
+  - backendtlspolicy.yaml
+  - servicemonitor.yaml
+  - snapshot-cronjob.yaml
+
+configMapGenerator:
+  # Mounted at /app; the hash suffix restarts the pod when the config changes.
+  - name: stratus-config
+    files:
+      - config.toml
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: stratus
