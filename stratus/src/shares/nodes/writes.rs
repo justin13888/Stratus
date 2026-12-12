@@ -562,7 +562,7 @@ pub async fn write_range(
             // so far: start again from this version.
             let journal = match written.take() {
                 Some(old) => {
-                    old.journal.clear().map_err(journal_failed)?;
+                    old.journal.clear().await.map_err(journal_failed)?;
                     old.journal
                 }
                 None => {

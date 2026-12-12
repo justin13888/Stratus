@@ -12,15 +12,21 @@
 //! at startup; that is #3's.
 //!
 //! [`Journal::apply`] blocks: run it off the async runtime's worker threads.
+//!
+//! A request can be dropped at any await: the request timeout fires, or the
+//! client resets its stream. Every write to a journal is positional and runs
+//! in a blocking task that holds the journal's I/O lock until the write is on
+//! the file, so a write whose request was dropped still finishes before the
+//! next one starts, and never lands on top of a range sent after it.
 
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, SeekFrom};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tracing::warn;
 
 /// How much of a journal [`Journal::apply`] copies at once.
@@ -116,7 +122,10 @@ pub enum RangeError {
 #[derive(Debug)]
 pub struct Journal {
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
+    /// Held by the write to `file` in flight, for as long as it runs, even
+    /// once the request that started it is gone.
+    io: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Journal {
@@ -131,12 +140,34 @@ impl Journal {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        Ok(Self { path, file })
+        Ok(Self {
+            path,
+            file: Arc::new(file),
+            io: Arc::default(),
+        })
+    }
+
+    /// Run `op` on the journal's file in a blocking task, once every write
+    /// started before it has finished. Dropping the future does not stop
+    /// `op`: the task holds the I/O lock until `op` returns, so whatever runs
+    /// on the file next runs after it.
+    async fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&File) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let held = self.io.clone().lock_owned().await;
+        let file = self.file.clone();
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            op(&file)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// Empty the journal, as it was when created.
-    pub fn clear(&self) -> io::Result<()> {
-        self.file.set_len(0)
+    pub async fn clear(&self) -> io::Result<()> {
+        self.run(|file| file.set_len(0)).await
     }
 
     /// Write `body`, which must be exactly `length` bytes, at `offset`, and
@@ -157,33 +188,21 @@ impl Journal {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: std::fmt::Display,
     {
-        // Writes under one lease are serialized by the caller, so sharing the
-        // file position with the journal's own handle is harmless.
-        let mut file = tokio::fs::File::from_std(self.file.try_clone()?);
-        let streamed = async {
-            file.seek(SeekFrom::Start(offset)).await?;
-            let mut written: u64 = 0;
-            while let Some(frame) = body.next().await {
-                let frame = frame.map_err(|e| RangeError::Body(e.to_string()))?;
-                let len = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-                if len > length - written {
-                    return Err(RangeError::TooLong);
-                }
-                file.write_all(&frame).await?;
-                written += len;
+        let mut written: u64 = 0;
+        while let Some(frame) = body.next().await {
+            let frame = frame.map_err(|e| RangeError::Body(e.to_string()))?;
+            let len = u64::try_from(frame.len()).unwrap_or(u64::MAX);
+            if len > length - written {
+                return Err(RangeError::TooLong);
             }
-            if written < length {
-                return Err(RangeError::TooShort);
-            }
-            Ok(())
+            let at = offset.saturating_add(written);
+            self.run(move |file| file.write_all_at(&frame, at)).await?;
+            written += len;
         }
-        .await;
-        // Always wait for the last write, even after an error: one left in
-        // flight would land after the next range had written over it.
-        let flushed = file.flush().await;
-        streamed?;
-        flushed?;
-        file.sync_data().await?;
+        if written < length {
+            return Err(RangeError::TooShort);
+        }
+        self.run(File::sync_data).await?;
         Ok(())
     }
 
@@ -191,6 +210,10 @@ impl Journal {
     /// `target`'s length to `size`, and sync it. Every range must end at or
     /// before `size`; bytes no range covers keep what `target` held, or are
     /// zero past its old end.
+    ///
+    /// It takes no I/O lock: a write still in flight from a dropped request
+    /// belongs to a range that is not acknowledged, and so lies outside
+    /// `ranges`, which only acknowledged ranges may be.
     pub fn apply(&self, ranges: &Ranges, target: &File, size: u64) -> io::Result<()> {
         let mut buffer = vec![0; COPY_CHUNK];
         for &(start, end) in ranges.as_slice() {
@@ -337,5 +360,34 @@ mod tests {
         ));
         // A journal name is never reused.
         assert!(Journal::create(dir.path(), "j").is_err());
+    }
+
+    /// A range dropped while its frame is being written, as the request
+    /// timeout or a stream reset drops it, finishes that write before the
+    /// range sent again over it starts, so the retry's bytes are what stay.
+    #[tokio::test]
+    async fn test_a_range_dropped_mid_body_never_lands_over_its_retry() {
+        const LEN: usize = 8 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::create(dir.path(), "j").unwrap();
+        for _ in 0..4 {
+            let (more, rest) = futures::channel::mpsc::unbounded::<Result<Bytes, String>>();
+            more.unbounded_send(Ok(Bytes::from(vec![b'a'; LEN])))
+                .unwrap();
+            let mut dropped = Box::pin(journal.write_range(0, 2 * LEN as u64, rest));
+            // The first frame goes to the file, and the rest never arrives.
+            assert!(futures::poll!(&mut dropped).is_pending());
+            drop(dropped);
+
+            let retry = futures::stream::iter([Ok::<_, String>(Bytes::from(vec![b'b'; LEN]))]);
+            journal.write_range(0, LEN as u64, retry).await.unwrap();
+            let mut read = vec![0; LEN];
+            journal.file.read_exact_at(&mut read, 0).unwrap();
+            assert!(
+                read.iter().all(|&byte| byte == b'b'),
+                "the dropped write landed last"
+            );
+            drop(more);
+        }
     }
 }

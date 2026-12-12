@@ -721,3 +721,50 @@ async fn test_one_range_at_a_time() {
     assert_eq!(spans(&first), [(0, 2)]);
     server.client.assert_conformance();
 }
+
+/// A range whose request is dropped mid-body, as the request timeout or a
+/// stream reset drops it, is not acknowledged and frees the lease's journal;
+/// the range sent again is what the commit writes.
+#[tokio::test]
+async fn test_a_range_dropped_mid_body_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f"), "").unwrap();
+    let server = Server::alice_and_bob(dir.path());
+    let file = server.lookup("alice", "f").await;
+    let lease = server.lease("alice", &file.id).await;
+    let held = (lease.id.as_str(), lease.fencing_token);
+
+    // A body that sends four bytes of eight and waits.
+    let (more, rest) = futures::channel::mpsc::unbounded::<Bytes>();
+    more.unbounded_send(Bytes::from_static(b"aaaa")).unwrap();
+    let dropped = server
+        .range("alice", &file.id, held, &file.version, (0, 8))
+        .body_stream(OCTETS, rest)
+        .send();
+    let reached = async {
+        for _ in 0..500 {
+            if server.journal(&file.id, &lease).await.status() == StatusCode::CONFLICT {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the range never started");
+    };
+    tokio::select! {
+        _ = dropped => panic!("the range finished without its body"),
+        () = reached => {}
+    }
+
+    assert!(spans(&server.journal(&file.id, &lease).await).is_empty());
+    server
+        .write(&file.id, &lease, &file.version, 0, b"bbbbbbbb")
+        .await
+        .assert_status(StatusCode::OK);
+    server
+        .commit(&file.id, &lease, &file.version, &[(0, 8)], 8)
+        .await
+        .assert_status(StatusCode::OK);
+    assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"bbbbbbbb");
+    drop(more);
+    server.client.assert_conformance();
+}
