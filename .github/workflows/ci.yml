@@ -54,6 +54,9 @@ jobs:
       # Fails when openapi.json is not the document the router builds, or
       # when the document is stamped non-authoritative.
       - run: cargo test -p stratus test_openapi_document_is_checked_in
+      # Generates stratus-client from that document: fails when spargen
+      # rejects it, or when the client no longer compiles.
+      - run: cargo build -p stratus-client
       - uses: actions/upload-artifact@v4
         with:
           name: openapi

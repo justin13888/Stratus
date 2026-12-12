@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::config::Share;
 use crate::db::Store;
+use crate::shares::nodes::feed::Feeds;
 use crate::vfs::Vfs;
 
 #[derive(Clone)]
@@ -11,11 +12,14 @@ pub struct ShareState<V: Vfs> {
     pub vfs: V,
     /// The state store, which holds the shares' grants
     pub store: Arc<Store>,
+    /// Each share's change feed.
+    pub feeds: Feeds,
 }
 
 impl<V: Vfs> ShareState<V> {
     pub fn new(shares: HashMap<String, Share>, vfs: V, store: Arc<Store>) -> Self {
         Self {
+            feeds: Feeds::new(shares.keys()),
             shares: Arc::new(shares),
             vfs,
             store,

@@ -1,12 +1,12 @@
-//! Debounced filesystem watcher utility
+//! Filesystem watchers.
 //!
-//! Provides a single, reusable watcher loop used by both the TLS certificate
-//! hot-reloader and the user database hot-reloader. Centralising the logic here
-//! ensures both subsystems behave identically and that any fix applies to both.
+//! [`start_file_watcher`] is the debounced watcher loop the TLS certificate
+//! hot-reloader uses. [`watch_tree`] watches a whole share for its change
+//! feed (`shares::nodes::feed`), passing every event on undebounced.
 
 use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Number of filesystem events to buffer before the consumer processes them.
@@ -95,6 +95,37 @@ pub fn start_file_watcher(
     });
 
     Ok(())
+}
+
+/// How many events of a watched tree are buffered before the OS watcher's
+/// thread waits for the consumer. While it waits the kernel queues events,
+/// and when its queue overflows the consumer is told to rescan
+/// ([`Event::need_rescan`]), so nothing is lost silently.
+pub const TREE_CHANNEL_CAPACITY: usize = 1024;
+
+/// Watch everything under `root`, directories created later included, and
+/// receive every event as it happens, undebounced.
+///
+/// The events stop when the returned watcher is dropped. A failure the OS
+/// watcher reports is passed on as an event asking for a rescan.
+pub fn watch_tree(
+    root: &Path,
+) -> Result<
+    (
+        notify::RecommendedWatcher,
+        tokio::sync::mpsc::Receiver<Event>,
+    ),
+    notify::Error,
+> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(TREE_CHANNEL_CAPACITY);
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        let event = res
+            .unwrap_or_else(|_| Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan));
+        // The receiver is gone only once the consumer stopped.
+        let _ = tx.blocking_send(event);
+    })?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok((watcher, rx))
 }
 
 #[cfg(test)]

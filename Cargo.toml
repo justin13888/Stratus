@@ -1,5 +1,5 @@
 [workspace]
-members = ["stratus"]
+members = ["stratus", "stratus-client"]
 resolver = "3"
 
 [workspace.package]

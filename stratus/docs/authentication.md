@@ -115,7 +115,7 @@ When the provider cannot be reached, a refresh that needs it answers `502` and t
 | 401 | An operation needing sign-in was called without a valid access token. |
 | 400 | A malformed request, an unknown or expired sign-in, a code or ID token the provider or Stratus rejected, or a refresh token that is no longer valid. |
 | 404 | `DELETE /auth/sessions/{id}` for a session the caller does not have. |
-| 429 | `POST /auth/sign-in` from a client address with 32 sign-ins already waiting, titled "Too many sign-ins". No other operation answers it; any operation answers the rate limit's 429, where it is on. |
+| 429 | `POST /auth/sign-in` from a client address with 32 sign-ins already waiting, or from an IPv6 /48 with 256 already waiting, titled "Too many sign-ins". No other operation answers it; any operation answers the rate limit's 429, where it is on. |
 | 502 | The identity provider could not be reached. |
 | 503 | No `[oidc]` section is configured, 10,000 sign-ins from all clients are waiting, or (for signed-in operations) the state store cannot be read. |
 
@@ -123,7 +123,7 @@ When the provider cannot be reached, a refresh that needs it answers `502` and t
 
 - The provider refresh token is kept in the state store, so the database and its snapshots must be protected like any credential store. Stratus's own tokens are stored only as hashes.
 - ID tokens are accepted only when signed with an asymmetric algorithm (RS, PS, ES, EdDSA). The provider's key set is kept for an hour, and fetched again, at most every 30 seconds, when a token names a key it does not hold, which follows the provider's key rotation.
-- Pending sign-ins are held in memory: a restart only means signing in again. At most 32 may wait for one client address (an IPv4 address, or an IPv6 /64), so one caller cannot fill the 10,000 that may wait in total. Behind a reverse proxy every request comes from the proxy's address, so set `security.trust_proxy_headers` there, as for rate limiting.
+- Pending sign-ins are held in memory: a restart only means signing in again. At most 32 may wait for one client address (an IPv4 address, or an IPv6 /64), and at most 256 for one IPv6 /48, so a caller holding one IPv4 address or one IPv6 /48 cannot fill the 10,000 that may wait in total. A caller holding 40 or more /48s (an IPv6 /42 or wider) still can, until its sign-ins expire after 10 minutes. Behind a reverse proxy every request comes from the proxy's address, so set `security.trust_proxy_headers` there, as for rate limiting.
 - Responses carrying tokens are sent with `Cache-Control: no-store`.
 
 ## Testing
