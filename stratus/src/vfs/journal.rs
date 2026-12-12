@@ -32,6 +32,12 @@
 //! never a mix. A commit that fails with an I/O error past the commit point
 //! keeps its record and journal for the next start to finish.
 //!
+//! Until then, its file takes no other commit: replaying the record at the
+//! next start would write over it. Every later commit to the file, through
+//! [`Journal::commit`] or [`settle`], first finishes the failed one in
+//! place, and is refused where that fails too. The lease's next journal is
+//! made beside the one its record names.
+//!
 //! Where the filesystem could clone a file copy-on-write (a reflink), the
 //! journal is used all the same: a clone swapped in by rename would give the
 //! file a new inode, which changes its version, breaks its hard links and
@@ -53,8 +59,8 @@ use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -70,6 +76,24 @@ const RECORD_SUFFIX: &str = ".commit";
 /// What a commit record is named while it is written, before the commit
 /// point: the journal's name and this.
 const PENDING_SUFFIX: &str = ".commit.pending";
+
+/// A commit of this run that failed past its commit point: its record and
+/// journal are still in place, and its file may hold part of the write.
+#[derive(Debug)]
+struct Unfinished {
+    /// The device and inode of the file it committed to.
+    file: (u64, u64),
+    record: PathBuf,
+    journal: PathBuf,
+}
+
+/// The commits of this run that failed past their commit point, until a
+/// later commit to their file finishes them.
+static UNFINISHED: Mutex<Vec<Unfinished>> = Mutex::new(Vec::new());
+
+fn unfinished() -> MutexGuard<'static, Vec<Unfinished>> {
+    UNFINISHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The file a commit applies to, as recovery finds it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,16 +242,31 @@ pub struct Journal {
 
 impl Journal {
     /// Create the journal `name` in `dir`, creating `dir` where it is
-    /// missing. Only the server's user may read either.
+    /// missing. Only the server's user may read either. Where `name` is the
+    /// journal of a commit that failed past its commit point, the journal is
+    /// `name.1`, or the first of `name.2`, `name.3` and so on that is free.
     pub fn create(dir: &Path, name: &str) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let path = dir.join(name);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut path = dir.join(name);
+        let mut tries = 0u32;
+        let file = loop {
+            let created = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            match created {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && unfinished().iter().any(|u| u.journal == path) =>
+                {
+                    tries += 1;
+                    path = dir.join(format!("{name}.{tries}"));
+                }
+                created => break created?,
+            }
+        };
         Ok(Self {
             path,
             file: Arc::new(file),
@@ -314,9 +353,11 @@ impl Journal {
     /// `size`; bytes no range covers keep what `file` held, or are zero past
     /// its old end.
     ///
-    /// On an error before the commit point, `file` is untouched. On one
-    /// after it, the record and the journal are kept, and the next start
-    /// finishes the write.
+    /// It first finishes any commit to `file` that failed past its commit
+    /// point ([`settle`]), and fails, with `file` as that left it, where it
+    /// cannot. On an error before the commit point, `file` is untouched. On
+    /// one after it, the record and the journal are kept: the next commit to
+    /// `file`, or the next start, finishes the write.
     ///
     /// It takes no I/O lock: a write still in flight from a dropped request
     /// belongs to a range that is not acknowledged, and so lies outside
@@ -340,6 +381,13 @@ impl Journal {
         target: &Target,
         step: &mut dyn FnMut(Step),
     ) -> io::Result<()> {
+        if self.committed.load(Ordering::SeqCst) {
+            // Its record is the failed commit's, for `settle` or recovery.
+            return Err(io::Error::other(
+                "the journal's last commit failed past its commit point",
+            ));
+        }
+        settle(file)?;
         let meta = file.metadata()?;
         let record = Record {
             root: target.root.as_os_str().as_bytes().to_vec(),
@@ -382,13 +430,81 @@ impl Journal {
             Err(e) => {
                 error!(
                     "A commit of the write journal {:?} failed past its commit point; \
-                     the next start finishes it: {}",
+                     the next commit to its file, or the next start, finishes it: {}",
                     self.path, e
                 );
+                unfinished().push(Unfinished {
+                    file: (record.dev, record.ino),
+                    record: committed,
+                    journal: self.path.clone(),
+                });
                 Err(e)
             }
         }
     }
+}
+
+/// Finish every commit to `file` that failed past its commit point in this
+/// run, so its record never replays over what is written to `file` next.
+/// Call it before changing `file` other than through [`Journal::commit`],
+/// which calls it itself. Fails, leaving `file` to no further change until
+/// the next start recovers it, where such a commit cannot be finished.
+pub fn settle(file: &File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    let key = (meta.dev(), meta.ino());
+    // Held throughout, so no other commit to `file` starts while the failed
+    // one is finished.
+    let mut unfinished = unfinished();
+    while let Some(at) = unfinished.iter().position(|u| u.file == key) {
+        if let Err(e) = finish_in_place(&unfinished[at], file) {
+            error!(
+                "A commit that failed past its commit point, {:?}, still cannot be \
+                 finished: {}",
+                unfinished[at].record, e
+            );
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "an earlier commit to the file failed past its commit point and \
+                     cannot be finished until the next start: {e}"
+                ),
+            ));
+        }
+        unfinished.swap_remove(at);
+    }
+    Ok(())
+}
+
+/// Finish the failed commit `unfinished` into `file`, its file, then remove
+/// its record and journal. A record that is gone, or names another file,
+/// has nothing left to finish.
+fn finish_in_place(unfinished: &Unfinished, file: &File) -> io::Result<()> {
+    let record: Record = match std::fs::read(&unfinished.record) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if (record.dev, record.ino) != unfinished.file {
+        return Ok(());
+    }
+    let journal = File::open(&unfinished.journal)?;
+    apply(&journal, &record, file, &mut |_| {})?;
+    // The record goes first, and durably, as in recovery.
+    std::fs::remove_file(&unfinished.record)?;
+    sync_dir(unfinished.record.parent().unwrap_or_else(|| Path::new(".")))?;
+    if let Err(e) = std::fs::remove_file(&unfinished.journal)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        warn!(
+            "Failed to remove the write journal {:?}: {}",
+            unfinished.journal, e
+        );
+    }
+    info!(
+        "Finished the commit {:?}, which had failed past its commit point",
+        unfinished.record
+    );
+    Ok(())
 }
 
 impl Drop for Journal {
@@ -920,6 +1036,70 @@ mod tests {
             CrashCase::new_contents()
         );
         assert_eq!(std::fs::read_dir(case.journals()).unwrap().count(), 0);
+    }
+
+    /// A commit that fails past its commit point while the server runs on
+    /// holds back every later commit to its file until it is finished: the
+    /// lease's next journal is made beside it, a later commit is refused
+    /// while the failed one still cannot be finished, and finishes it first
+    /// once it can, so no record is left to replay over the later write.
+    #[tokio::test]
+    async fn test_a_commit_failing_past_its_commit_point_holds_back_later_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let journals = dir.path().join("journal");
+        let target_path = dir.path().join("file");
+        std::fs::write(&target_path, b"0123456789").unwrap();
+        let at = Target {
+            root: dir.path().to_path_buf(),
+            names: vec![b"file".to_vec()],
+        };
+        let listed = || {
+            let mut names: Vec<_> = std::fs::read_dir(&journals)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        // A handle the copy cannot write through fails it past the commit
+        // point, as a failing disk does.
+        let read_only = File::open(&target_path).unwrap();
+        let writable = OpenOptions::new().write(true).open(&target_path).unwrap();
+
+        let first = Journal::create(&journals, "lease").unwrap();
+        first.write_range(0, 3, frames(&[b"abc"])).await.unwrap();
+        let ranges = Ranges::covering([(0, 3)]);
+        assert!(first.commit(&ranges, &read_only, 10, &at).is_err());
+        // The same journal takes no second commit over its record.
+        assert!(first.commit(&ranges, &writable, 10, &at).is_err());
+        drop(first);
+        assert_eq!(listed(), ["lease", "lease.commit"]);
+
+        // The lease writes on, in a journal beside the failed one.
+        let second = Journal::create(&journals, "lease").unwrap();
+        second.write_range(3, 2, frames(&[b"de"])).await.unwrap();
+        let ranges = Ranges::covering([(3, 5)]);
+        assert_eq!(listed(), ["lease", "lease.1", "lease.commit"]);
+
+        // Refused while the failed commit cannot be finished: nothing of it
+        // is recorded or written.
+        assert!(second.commit(&ranges, &read_only, 8, &at).is_err());
+        assert!(settle(&read_only).is_err());
+        assert_eq!(listed(), ["lease", "lease.1", "lease.commit"]);
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"0123456789");
+
+        // Once it can be, the failed commit is finished first.
+        second.commit(&ranges, &writable, 8, &at).unwrap();
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"abcde567");
+        assert_eq!(listed(), ["lease.1"]);
+        drop(second);
+
+        // Nothing replays over it at the next start, and a truncation
+        // without a journal finds nothing left to finish.
+        let recovered = recover(&journals, open_plain).unwrap();
+        assert_eq!(recovered, Recovered::default());
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"abcde567");
+        settle(&writable).unwrap();
     }
 
     /// A committed write whose file is gone, or was replaced by another under

@@ -50,7 +50,7 @@ use crate::shares::authz::Access;
 use crate::shares::directory::EntryKind;
 use crate::shares::{LocalShares, record_share_request};
 use crate::vfs::beneath::{Kind, Meta};
-use crate::vfs::journal::{Journal, RangeError, Ranges, Target};
+use crate::vfs::journal::{self, Journal, RangeError, Ranges, Target};
 
 /// The largest size a file may be written to: the largest offset the
 /// filesystem's interfaces take.
@@ -740,8 +740,11 @@ pub async fn commit_write(
                     };
                     w.journal.commit(&w.ranges, &file, request.size, &at)
                 }
-                // Setting the length alone changes the file in one step.
-                None => file.set_len(request.size).and_then(|()| file.sync_all()),
+                // Setting the length alone changes the file in one step, once
+                // no failed commit is left to replay over it.
+                None => journal::settle(&file)
+                    .and_then(|()| file.set_len(request.size))
+                    .and_then(|()| file.sync_all()),
             };
             outcome.map_err(|e| {
                 error!("Failed to commit a write to node {}: {}", id, e);
