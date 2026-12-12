@@ -198,7 +198,7 @@ pub fn router(middleware: &middleware::MiddlewareConfig) -> Result<Sealed<App>> 
 }
 
 /// How to invoke the binary.
-const USAGE: &str = "usage: stratus [adopt [--dry-run] | reconcile | grants ...]";
+const USAGE: &str = "usage: stratus [adopt [--dry-run] | reconcile | grants ... | health]";
 
 /// What the command line asks for. Every command reads `./config.toml`.
 #[derive(Debug, PartialEq, Eq)]
@@ -214,6 +214,11 @@ enum Command {
     /// `stratus grants ...`: list, set or revoke a share's grants, or show
     /// the record of changes to them, in the state store directly.
     Grants(shares::grants::GrantsCommand),
+    /// `stratus health`: ask the server this configuration describes for
+    /// `/health`, succeeding only when it answers that every share is
+    /// reachable. A container healthcheck runs it, as the image has no shell
+    /// or HTTP client of its own.
+    Health,
 }
 
 /// The command the arguments after the program name ask for.
@@ -228,6 +233,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
         ["adopt"] => Ok(Command::Adopt { dry_run: false }),
         ["adopt", "--dry-run"] => Ok(Command::Adopt { dry_run: true }),
         ["reconcile"] => Ok(Command::Reconcile),
+        ["health"] => Ok(Command::Health),
         ["grants", rest @ ..] => shares::grants::GrantsCommand::parse(rest)
             .map(Command::Grants)
             .ok_or_else(|| eyre!("usage: {}", shares::grants::USAGE)),
@@ -248,6 +254,19 @@ async fn main() -> Result<ExitCode> {
         Command::Serve => run_server(config).await.map(|()| ExitCode::SUCCESS),
         Command::Adopt { dry_run } => Ok(exit_code(adopt::run(&config.volumes, dry_run))),
         Command::Reconcile => Ok(exit_code(adopt::reconcile::run(&config.volumes))),
+        Command::Health => {
+            let addr = probe_address(config.server.bind_address, config.server.port);
+            match probe_health(addr).await {
+                Ok(()) => {
+                    println!("healthy");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("unhealthy: {e}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
         Command::Grants(grants) => {
             let workdir = config
                 .server
@@ -275,6 +294,50 @@ fn exit_code(success: bool) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// How long `stratus health` waits for an answer, inside the 3-second
+/// timeout the Compose healthcheck gives it, so a hung server is reported as
+/// such rather than the probe being killed.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Where a probe on the same host reaches a server bound to `bind:port`: the
+/// loopback address of the same family when it listens on every address.
+fn probe_address(bind: std::net::IpAddr, port: u16) -> SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ip = match bind {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, port)
+}
+
+/// Ask the server at `addr` for `/health` over HTTP/2 and TLS, succeeding
+/// only on a success status.
+///
+/// The certificate is not verified: the probe checks the server answers, and
+/// the certificate is often self-signed or names a host other than the
+/// address probed.
+async fn probe_health(addr: SocketAddr) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .tls_danger_accept_invalid_certs(true)
+        .no_proxy()
+        .timeout(PROBE_TIMEOUT)
+        .build()?;
+    let response = client
+        .get(format!("https://{addr}/health"))
+        .send()
+        .await
+        .map_err(|e| eyre!("no answer from {addr}: {e}"))?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        let body = response.text().await.unwrap_or_default();
+        Err(eyre!("{addr} answered {status}: {body}"))
     }
 }
 
@@ -588,6 +651,8 @@ mod tests {
         assert_eq!(parse(&[]), Some(Command::Serve));
         assert_eq!(parse(&["adopt"]), Some(Command::Adopt { dry_run: false }));
         assert_eq!(parse(&["reconcile"]), Some(Command::Reconcile));
+        assert_eq!(parse(&["health"]), Some(Command::Health));
+        assert_eq!(parse(&["health", "x"]), None);
         assert_eq!(
             parse(&["grants", "list", "docs"]),
             Some(Command::Grants(shares::grants::GrantsCommand::List {
@@ -965,6 +1030,46 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("\"ok\""));
 
         served.stop().await;
+    }
+
+    #[test]
+    fn test_probe_address_uses_loopback_for_unspecified() {
+        let probe = |bind: &str| probe_address(bind.parse().unwrap(), 8443).to_string();
+        assert_eq!(probe("0.0.0.0"), "127.0.0.1:8443");
+        assert_eq!(probe("::"), "[::1]:8443");
+        assert_eq!(probe("10.0.0.5"), "10.0.0.5:8443");
+        assert_eq!(probe("127.0.0.1"), "127.0.0.1:8443");
+    }
+
+    #[tokio::test]
+    async fn test_probe_health_succeeds_against_a_healthy_server() {
+        let served = Served::start().await;
+        probe_health(served.addr).await.unwrap();
+        served.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_probe_health_fails_when_a_share_is_unreachable() {
+        let mut shares = HashMap::new();
+        shares.insert(
+            "missing".to_string(),
+            share_at("/nonexistent/path/that/does/not/exist"),
+        );
+        let served = Served::start_with(shares).await;
+        let error = probe_health(served.addr).await.unwrap_err().to_string();
+        assert!(error.contains("503"), "{error}");
+        served.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_probe_health_fails_when_nothing_listens() {
+        // Bound and dropped, so nothing listens on it.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let error = probe_health(addr).await.unwrap_err().to_string();
+        assert!(error.contains("no answer"), "{error}");
     }
 
     #[tokio::test]
