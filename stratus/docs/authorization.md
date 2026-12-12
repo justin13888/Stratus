@@ -67,7 +67,7 @@ A volume may give every user a home, with `homes = "users/{username}"` under `[v
 - A home belongs to the account, its issuer and subject, that first opened it. It keeps its name when the identity provider renames the user, and a later account taking the same username is refused rather than given it. A folder already there under that name, such as a home carried over from Samba, goes to the first account to claim the name.
 - A username that is not one valid file name (empty, `.`, `..`, holding `/` or NUL, or over 255 bytes) gets no home.
 - The owner holds `write` on their home. `home` takes no grants, so nobody holds `manage` on it, and an administrator reaches only their own home through it.
-- No share may be named `home`, or hold, or sit inside, the homes' folder.
+- While a volume declares homes, no share may be named `home`, or hold, or sit inside, the homes' folder. Without homes, `home` is an ordinary share name.
 
 ## What a share serves
 

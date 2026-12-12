@@ -180,8 +180,8 @@ path = "./test"
 # subject) that first claimed it: it stays theirs if they are renamed, and a
 # later account taking the same username gets none. A username that is not
 # one valid file name gets no home. The folder before "/{username}" must exist,
-# and may hold no share. At most one volume declares homes, and no share may be
-# named "home".
+# and may hold no share. At most one volume declares homes, and while one does,
+# no share may be named "home".
 # homes = "users/{username}"
 
 [shares.files]

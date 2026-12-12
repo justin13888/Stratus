@@ -367,7 +367,8 @@ pub struct Share {
 pub const RESERVED_FOLDER: &str = ".stratus";
 
 /// The share each signed-in user reaches their own home through, where a
-/// volume declares `homes`. No configured share may take the name.
+/// volume declares `homes`. No configured share may take the name while one
+/// does.
 pub const HOME_SHARE: &str = "home";
 
 /// What a volume's `homes` template ends in: the user's home folder is named
@@ -695,10 +696,13 @@ impl ServerConfig {
             // serve every home to whoever it grants.
             share_roots.push((&home_share, root));
         }
+        // The name is taken only where a volume declares homes: without
+        // them a share may still be called `home`.
+        let declares_homes = !share_roots.is_empty();
 
         for (name, share) in &self.shares {
             check_name("share", name)?;
-            if *name == home_share {
+            if declares_homes && *name == home_share {
                 return Err(ConfigError::ReservedShareName(name.clone()));
             }
             let (volume, volume_root) = volume_roots
@@ -1328,11 +1332,29 @@ mod tests {
             );
         }
         fx.mkdir("vol/h");
-        let result = fx.load(&format!("{}{}", fx.volume(), share(HOME_SHARE, "h")));
+        let result = fx.load(&format!(
+            "{}{}",
+            homes(&fx, "users/{username}"),
+            share(HOME_SHARE, "h")
+        ));
         assert!(
             matches!(result, Err(ConfigError::ReservedShareName(_))),
             "{result:?}"
         );
+    }
+
+    /// Without a volume declaring homes, `home` is an ordinary share name:
+    /// a configuration that already uses it still starts.
+    #[test]
+    fn test_home_is_an_ordinary_share_name_without_homes() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/h");
+        let config = fx
+            .load(&format!("{}{}", fx.volume(), share(HOME_SHARE, "h")))
+            .unwrap();
+        let shares = config.resolve_shares();
+        assert!(!shares[HOME_SHARE].homes);
+        assert_eq!(shares[HOME_SHARE].path, fx.path("vol").join("h"));
     }
 
     #[test]

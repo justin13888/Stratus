@@ -7,9 +7,14 @@
 //! administrator holds `manage` on every share. A share with no grant
 //! matching the caller is not theirs to see at all.
 //!
-//! The home share ([`HOME_SHARE`]) is the one exception: it takes no grants,
-//! and serves every signed-in user their own home and nothing else, with
-//! `write` on it. An administrator holds no more there than anyone.
+//! The home share ([`HOME_SHARE`]), where a volume declares homes, is the one
+//! exception: it takes no grants, and serves every signed-in user their own
+//! home and nothing else, with `write` on it. An administrator holds no more
+//! there than anyone. Its grants are refused where the share is known to be
+//! the home share - by the grants CLI, and by the API, where nobody holds
+//! `manage` on it - not here: without homes, `home` is an ordinary share.
+//!
+//! [`HOME_SHARE`]: crate::config::HOME_SHARE
 //!
 //! The configuration grants nothing, and there is no guest or anonymous
 //! access: a caller without a valid access token never reaches this check,
@@ -26,7 +31,6 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::auth::User;
-use crate::config::HOME_SHARE;
 use crate::db::{DbError, Store};
 
 /// A level of access to a share, lowest first.
@@ -439,11 +443,6 @@ pub fn set(
     access: Access,
     now: i64,
 ) -> Result<(Grant, Option<Access>), GrantError> {
-    if share == HOME_SHARE {
-        return Err(GrantError::BadTarget(format!(
-            "the `{HOME_SHARE}` share serves each user their own home and takes no grants"
-        )));
-    }
     let Found {
         existing,
         user_id,
@@ -768,30 +767,6 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(result, Err(GrantError::UnknownUser(_))));
-    }
-
-    /// The home share is each user's own: nothing can be granted on it.
-    #[test]
-    fn test_the_home_share_takes_no_grants() {
-        let (_dir, store) = store();
-        let result = change_grants(&store, |tx, audit| {
-            set(
-                tx,
-                audit,
-                &CLI,
-                HOME_SHARE,
-                &TargetName::Everyone,
-                Access::Read,
-                0,
-            )
-        })
-        .unwrap();
-        assert!(
-            matches!(result, Err(GrantError::BadTarget(_))),
-            "{result:?}"
-        );
-        let grants = store.transaction(|tx| list(tx, HOME_SHARE)).unwrap();
-        assert!(grants.is_empty());
     }
 
     /// Every change is recorded with who made it; a set that changes nothing
