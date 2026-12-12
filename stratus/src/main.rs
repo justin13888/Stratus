@@ -310,6 +310,7 @@ async fn serve(
     transport: &Transport,
     shutdown: Shutdown,
 ) -> Result<()> {
+    let mut draining = tokio::task::JoinSet::new();
     let mut current = start(
         &service,
         &listener,
@@ -352,7 +353,7 @@ async fn serve(
                 match next {
                     Ok(next) => {
                         let previous = std::mem::replace(&mut current, next);
-                        tokio::spawn(async move {
+                        draining.spawn(async move {
                             if let Err(e) = previous.shutdown().await {
                                 warn!("Previous server generation stopped with an error: {e}");
                             }
@@ -371,8 +372,11 @@ async fn serve(
     let stopped = current
         .shutdown()
         .await
-        .map_err(|e| eyre!("Server error: {e}"))?;
-    info!("Server stopped: {:?}", stopped);
+        .map_err(|e| eyre!("Server error: {e}"));
+    // Generations replaced by a reload are draining under the same shutdown;
+    // returning before them would cut their connections off.
+    while draining.join_next().await.is_some() {}
+    info!("Server stopped: {:?}", stopped?);
     Ok(())
 }
 
