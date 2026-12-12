@@ -21,6 +21,10 @@ const TTL: u64 = 1_000;
 /// How many clients there are; each is a user of its own.
 const CLIENTS: usize = 4;
 
+/// How many live leases a client may hold: few, so clients that abandon
+/// leases by asking again run into the bound.
+const MAX_HELD: u64 = 3;
+
 /// The tree leased: the share's root, a directory `a` holding the files
 /// `a/x` and `a/y`, and a file `z` in the root.
 const PARENTS: [Option<usize>; 5] = [None, Some(0), Some(1), Some(1), Some(0)];
@@ -81,6 +85,7 @@ fn op() -> impl Strategy<Value = Op> {
 /// A lease the model knows was granted.
 struct Window {
     id: LeaseId,
+    client: usize,
     node: usize,
     mode: Mode,
     /// The server process that granted it.
@@ -158,7 +163,7 @@ impl Model {
             .unwrap();
         let clock = Arc::new(ManualClock(AtomicU64::new(0)));
         Self {
-            leases: Leases::with_clock(store.clone(), clock.clone(), Duration::from_millis(TTL)),
+            leases: manager(&store, &clock),
             store,
             ids,
             clock,
@@ -224,6 +229,15 @@ impl Model {
                     assert_eq!(got, Err(Refusal::Root));
                     return;
                 }
+                let held = self
+                    .windows
+                    .iter()
+                    .filter(|w| w.client == client && self.live(w))
+                    .count();
+                if held as u64 >= MAX_HELD {
+                    assert_eq!(got, Err(Refusal::TooMany), "client {client} holds {held}");
+                    return;
+                }
                 if blocked {
                     assert_eq!(got, Err(Refusal::Conflict), "{mode:?} on {node}");
                     return;
@@ -241,6 +255,7 @@ impl Model {
                 }
                 self.windows.push(Window {
                     id: grant.id,
+                    client,
                     node,
                     mode,
                     process: self.process,
@@ -323,15 +338,17 @@ impl Model {
                 self.process += 1;
                 self.started = self.now;
                 self.clock = Arc::new(ManualClock(AtomicU64::new(0)));
-                self.leases = Leases::with_clock(
-                    self.store.clone(),
-                    self.clock.clone(),
-                    Duration::from_millis(TTL),
-                );
+                self.leases = manager(&self.store, &self.clock);
             }
         }
         self.assert_no_two_writers();
     }
+}
+
+/// A lease manager on `clock`, as a new server process starts one.
+fn manager(store: &Arc<Store>, clock: &Arc<ManualClock>) -> Leases {
+    Leases::with_clock(store.clone(), clock.clone(), Duration::from_millis(TTL))
+        .with_max_per_holder(MAX_HELD)
 }
 
 /// The user ID of `client`.

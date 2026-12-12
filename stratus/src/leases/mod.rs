@@ -38,6 +38,11 @@ use crate::shares::nodes::index::{self, MalformedId, NodeId};
 /// How long a lease lives without being renewed.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 
+/// How many live leases one holder may hold in one share. Every acquire
+/// looks at the share's live leases while it holds the store, so this bounds
+/// what one user can make everyone else's store operations wait on.
+pub const MAX_LEASES_PER_HOLDER: u64 = 64;
+
 /// What a lease lets its holder do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Schema, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,6 +142,10 @@ pub enum Refusal {
     /// hold back every other exclusive lease in the share.
     #[error("the share's root takes no exclusive lease")]
     Root,
+    /// The holder already holds [`MAX_LEASES_PER_HOLDER`] live leases in the
+    /// share.
+    #[error("the holder holds as many live leases in the share as it may")]
+    TooMany,
 }
 
 /// A monotonic clock, in milliseconds since some fixed point of the process.
@@ -177,6 +186,8 @@ pub struct Leases {
     /// This process's mark on the leases it grants: random, so no other
     /// process, before or after a restart, can hold the same.
     boot: [u8; 16],
+    /// How many live leases one holder may hold in one share.
+    max_per_holder: u64,
 }
 
 /// A lease as the store holds it.
@@ -207,6 +218,16 @@ impl Leases {
             clock,
             ttl,
             boot,
+            max_per_holder: MAX_LEASES_PER_HOLDER,
+        }
+    }
+
+    /// This manager, letting one holder hold `max` live leases in a share.
+    #[cfg(test)]
+    fn with_max_per_holder(self, max: u64) -> Self {
+        Self {
+            max_per_holder: max,
+            ..self
         }
     }
 
@@ -237,7 +258,16 @@ impl Leases {
             if mode == Mode::Exclusive && ancestors.is_empty() {
                 return Ok(Err(Refusal::Root));
             }
-            for lease in self.live(tx, share, now)? {
+            self.purge(tx, share, now)?;
+            let held: i64 = tx.query_row(
+                "SELECT count(*) FROM leases WHERE share = ?1 AND holder = ?2",
+                params![share, holder],
+                |row| row.get(0),
+            )?;
+            if held >= sql(self.max_per_holder) {
+                return Ok(Err(Refusal::TooMany));
+            }
+            for lease in self.in_the_way(tx, share, node, mode)? {
                 if self.conflicts(tx, share, (node, mode, &ancestors), &lease)? {
                     return Ok(Err(Refusal::Conflict));
                 }
@@ -294,15 +324,34 @@ impl Leases {
         Ok(index::ancestors(tx, share, lease.node)?.is_some_and(|around| around.contains(&node)))
     }
 
-    /// The share's live leases, deleting every void one first.
-    fn live(&self, tx: &Transaction<'_>, share: &str, now: u64) -> rusqlite::Result<Vec<Row>> {
+    /// Delete every void lease in the share.
+    fn purge(&self, tx: &Transaction<'_>, share: &str, now: u64) -> rusqlite::Result<()> {
         tx.execute(
             "DELETE FROM leases WHERE share = ?1 AND (boot <> ?2 OR expires_at <= ?3)",
             params![share, self.boot.as_slice(), sql(now)],
         )?;
-        let mut stmt =
-            tx.prepare("SELECT node, mode, fencing_token FROM leases WHERE share = ?1")?;
-        stmt.query_map([share], row)?.collect()
+        Ok(())
+    }
+
+    /// The share's leases that may stand in the way of a lease of `mode` on
+    /// `node`, once void ones are purged: those on `node`, and, for an
+    /// exclusive lease, every other exclusive one.
+    fn in_the_way(
+        &self,
+        tx: &Transaction<'_>,
+        share: &str,
+        node: NodeId,
+        mode: Mode,
+    ) -> rusqlite::Result<Vec<Row>> {
+        let mut stmt = tx.prepare(
+            "SELECT node, mode, fencing_token FROM leases
+             WHERE share = ?1 AND (node = ?2 OR (?3 AND mode = 'exclusive'))",
+        )?;
+        stmt.query_map(
+            params![share, node.as_bytes().as_slice(), mode == Mode::Exclusive],
+            row,
+        )?
+        .collect()
     }
 
     /// `holder`'s lease `id` in the share, if it is live; a void one is
@@ -584,6 +633,39 @@ mod tests {
         // Nor does it hold back a lease anywhere else.
         fx.grant(fx.d, 1, Mode::Exclusive);
         fx.grant(fx.g, 2, Mode::Exclusive);
+    }
+
+    #[test]
+    fn test_a_holder_holds_a_bounded_number_of_leases() {
+        let mut fx = Fixture::new();
+        fx.leases = fx.leases.clone().with_max_per_holder(2);
+        let first = fx.grant(fx.f, 1, Mode::Shared);
+        fx.grant(fx.f, 1, Mode::Shared);
+        assert_eq!(fx.refused(fx.g, 1, Mode::Exclusive), Refusal::TooMany);
+        // Another holder has a bound of its own.
+        fx.grant(fx.g, 2, Mode::Exclusive);
+        // A released lease frees its place, and so does an expired one.
+        fx.leases.release("s", first.id, 1).unwrap().unwrap();
+        fx.grant(fx.f, 1, Mode::Shared);
+        assert_eq!(fx.refused(fx.f, 1, Mode::Shared), Refusal::TooMany);
+        fx.at(TTL.as_millis().try_into().unwrap());
+        fx.grant(fx.f, 1, Mode::Shared);
+        // The bound is per share.
+        let other = fx
+            .store
+            .transaction(|tx| {
+                index::root(tx, "t").and_then(|root| index::child(tx, "t", root, b"h"))
+            })
+            .unwrap();
+        fx.grant(fx.f, 1, Mode::Shared);
+        fx.leases
+            .acquire("t", other, 1, Mode::Shared)
+            .unwrap()
+            .unwrap();
+        fx.leases
+            .acquire("t", other, 1, Mode::Shared)
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

@@ -46,6 +46,19 @@ pub enum LeaseError {
     )]
     Expired,
 
+    /// The caller already holds as many live leases in the share as one user
+    /// may. Release one, or let one expire, first.
+    #[error(
+        "you hold {} live leases in this share, as many as one user may; release one first",
+        crate::leases::MAX_LEASES_PER_HOLDER
+    )]
+    #[problem(
+        status = 409,
+        title = "Too many leases",
+        type = "urn:stratus:problem:too-many-leases"
+    )]
+    TooMany,
+
     /// The lease ID is not 32 lowercase hexadecimal digits.
     #[error("a lease ID is 32 lowercase hexadecimal digits")]
     #[problem(status = 400, title = "Bad lease ID")]
@@ -156,6 +169,7 @@ pub async fn acquire_lease(
             match leases.acquire(&share.key, id, holder, mode)? {
                 Ok(grant) => Ok(grant),
                 Err(Refusal::Conflict) => Err(LeaseError::Conflict),
+                Err(Refusal::TooMany) => Err(LeaseError::TooMany),
                 Err(Refusal::Root) => Err(ShareError::WrongKind(
                     "the share's root cannot be moved, renamed or deleted, so it takes no lease",
                 )
@@ -373,6 +387,32 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::BAD_REQUEST);
+        client.assert_conformance();
+    }
+
+    #[tokio::test]
+    async fn test_a_user_holds_a_bounded_number_of_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "f").unwrap();
+        let (client, tokens) = server(
+            dir.path(),
+            &[("alice", Access::Read), ("bob", Access::Read)],
+        );
+        let (alice, bob) = (&tokens["alice"], &tokens["bob"]);
+        let f = lookup(&client, alice, "f.txt").await;
+        for _ in 0..crate::leases::MAX_LEASES_PER_HOLDER {
+            acquire(&client, alice, &f, "shared")
+                .await
+                .assert_status(StatusCode::CREATED);
+        }
+        problem(
+            &acquire(&client, alice, &f, "shared").await,
+            StatusCode::CONFLICT,
+            "urn:stratus:problem:too-many-leases",
+        );
+        acquire(&client, bob, &f, "shared")
+            .await
+            .assert_status(StatusCode::CREATED);
         client.assert_conformance();
     }
 

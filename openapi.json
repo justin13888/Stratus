@@ -1,56 +1,6 @@
 {
   "components": {
     "responses": {
-      "LeaseConflictProblemStatus409": {
-        "content": {
-          "application/problem+json": {
-            "schema": {
-              "oneOf": [
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "urn:stratus:problem:lease-conflict",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ]
-                },
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "about:blank",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        },
-        "description": "Lease conflict; Wrong kind of entry",
-        "headers": {
-          "Server": {
-            "description": "The configured server name.",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "ListingStatus200": {
         "content": {
           "application/json": {
@@ -605,7 +555,7 @@
           }
         }
       },
-      "ProblemStatus409": {
+      "ProblemStatus409_069fc0d0": {
         "content": {
           "application/problem+json": {
             "schema": {
@@ -626,6 +576,73 @@
           }
         },
         "description": "Wrong kind of entry",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemStatus409_35db305d": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:lease-conflict",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Lease conflict"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:too-many-leases",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Too many leases"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Lease conflict; Too many leases; Wrong kind of entry",
         "headers": {
           "Server": {
             "description": "The configured server name.",
@@ -3369,7 +3386,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -3438,7 +3455,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -3559,7 +3576,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "412": {
             "$ref": "#/components/responses/Status412"
@@ -3811,7 +3828,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "413": {
             "content": {
@@ -3998,7 +4015,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4251,7 +4268,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "413": {
             "$ref": "#/components/responses/ProblemStatus413"
@@ -4328,7 +4345,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4394,7 +4411,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/LeaseConflictProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_35db305d"
           },
           "410": {
             "$ref": "#/components/responses/ProblemStatus410"
@@ -4556,7 +4573,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/LeaseConflictProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_35db305d"
           },
           "410": {
             "$ref": "#/components/responses/ProblemStatus410"
@@ -4616,7 +4633,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4682,7 +4699,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4748,7 +4765,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -4931,7 +4948,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -5010,7 +5027,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -5136,7 +5153,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -5314,7 +5331,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/LeaseConflictProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_35db305d"
           },
           "410": {
             "$ref": "#/components/responses/ProblemStatus410"
@@ -5383,7 +5400,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
