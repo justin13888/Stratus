@@ -3,7 +3,9 @@
 //! It holds users, groups, grants, sessions, leases and fencing counters,
 //! trash records, and E2EE key envelopes; never file contents and never a
 //! copy of the tree. The database runs in WAL mode with `synchronous=FULL`,
-//! so a committed transaction survives a crash or power loss.
+//! so a committed transaction survives a crash or power loss. Every table but
+//! leases records something held nowhere else (the first migration says why
+//! for each), so the snapshots below are the store's only backup.
 //!
 //! The schema is a numbered list of migrations, [`MIGRATIONS`]. SQLite's
 //! `user_version` records how many have been applied, and [`Store::open`]

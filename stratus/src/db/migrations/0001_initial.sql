@@ -1,8 +1,16 @@
 -- Version 1: identity, grants, sessions, leases, fencing, trash and E2EE envelopes.
 --
 -- Times are Unix seconds (UTC). The database holds no file contents and no
--- copy of the tree. Grants, sessions and envelopes cannot be rebuilt from
--- anything else; every other table can be rebuilt from nothing.
+-- copy of the tree, but every table except leases must survive, because
+-- nothing else holds what it records:
+--   - users, groups and group_members: grants, sessions, envelopes and trash
+--     refer to them by id, and memberships are recorded nowhere else;
+--   - grants, sessions and e2ee_envelopes: who may do what, who is signed in,
+--     and the only copy of each wrapped key;
+--   - fencing_counters: a counter restarted from zero would issue tokens a
+--     stale holder's older, higher token outranks;
+--   - trash: the original path of each trashed entry.
+-- Leases may be lost: they expire, and their holders acquire them again.
 
 -- A person, identified by their OIDC issuer and subject.
 CREATE TABLE users (
