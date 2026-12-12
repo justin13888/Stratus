@@ -1,3 +1,4 @@
+use crate::adopt::{DIR_MODE, FILE_MODE};
 use crate::errors::VfsError;
 use crate::names;
 use futures::stream::{Stream, StreamExt};
@@ -5,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use tokio::fs;
-use tokio::io::{AsyncRead, AsyncSeek};
+use tokio::io::{AsyncRead, AsyncSeek, AsyncWriteExt};
 use tokio_stream::wrappers::ReadDirStream;
 use tracing::{debug, warn};
 
@@ -186,16 +187,28 @@ impl Vfs for LocalFs {
                 _ => break,
             }
         }
-        fs::create_dir_all(path)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(DIR_MODE)
+            .create(path)
             .await
             .map_err(|e| map_io_err(e, path))
     }
 
     async fn write(&self, path: &Path, contents: &[u8]) -> Result<(), VfsError> {
         names::check_last(path)?;
-        fs::write(path, contents)
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(FILE_MODE)
+            .open(path)
             .await
-            .map_err(|e| map_io_err(e, path))
+            .map_err(|e| map_io_err(e, path))?;
+        file.write_all(contents)
+            .await
+            .map_err(|e| map_io_err(e, path))?;
+        file.flush().await.map_err(|e| map_io_err(e, path))
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<(), VfsError> {
@@ -381,6 +394,36 @@ mod tests {
             .await
             .unwrap();
         assert!(root.join("File").is_file() && root.join("Dir/sub").is_dir());
+    }
+
+    /// What the server creates has the modes adoption keeps, or narrower
+    /// where the umask says so, never wider; rewriting a file keeps its mode.
+    #[tokio::test]
+    async fn test_creates_with_the_modes_adoption_keeps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let vfs = LocalFs::new();
+        vfs.create_dir_all(&root.join("a/b")).await.unwrap();
+        vfs.write(&root.join("a/b/new"), b"x").await.unwrap();
+        let mode = |path: &str| {
+            std_fs::metadata(root.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("a") & !DIR_MODE, 0);
+        assert_eq!(mode("a/b") & !DIR_MODE, 0);
+        assert_eq!(mode("a/b/new") & !FILE_MODE, 0);
+        assert_eq!(std_fs::read(root.join("a/b/new")).unwrap(), b"x");
+
+        std_fs::write(root.join("old"), b"old contents").unwrap();
+        std_fs::set_permissions(root.join("old"), std_fs::Permissions::from_mode(0o600)).unwrap();
+        vfs.write(&root.join("old"), b"new").await.unwrap();
+        assert_eq!(mode("old"), 0o600);
+        assert_eq!(std_fs::read(root.join("old")).unwrap(), b"new");
     }
 
     mod path_properties {

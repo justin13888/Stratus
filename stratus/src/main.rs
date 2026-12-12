@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use listenfd::ListenFd;
 use serde::Serialize;
 use tracing::{error, info, warn};
 
+mod adopt;
 mod auth;
 mod config;
 mod db;
@@ -157,13 +159,65 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
     Ok(router.seal())
 }
 
+/// How to invoke the binary.
+const USAGE: &str = "usage: stratus [adopt [--dry-run] | reconcile]";
+
+/// What the command line asks for. Every command reads `./config.toml`.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    /// `stratus`: serve the configured shares.
+    Serve,
+    /// `stratus adopt [--dry-run]`: adopt every configured volume, or with
+    /// `--dry-run` only report what adoption would do.
+    Adopt { dry_run: bool },
+    /// `stratus reconcile`: repair drift on every adopted volume and report
+    /// it as an error.
+    Reconcile,
+}
+
+/// The command the arguments after the program name ask for.
+fn parse_command(args: &[String]) -> Result<Command> {
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => Ok(Command::Serve),
+        ["adopt"] => Ok(Command::Adopt { dry_run: false }),
+        ["adopt", "--dry-run"] => Ok(Command::Adopt { dry_run: true }),
+        ["reconcile"] => Ok(Command::Reconcile),
+        _ => Err(eyre!("{USAGE}")),
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     color_eyre::install()?;
     // Load environment variables from .env file if present
     dotenvy::dotenv().ok();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = parse_command(&args)?;
     let config = ServerConfig::from_file("./config.toml")?;
+    match command {
+        Command::Serve => run_server(config).await.map(|()| ExitCode::SUCCESS),
+        Command::Adopt { dry_run } => Ok(exit_code(adopt::run(&config.volumes, dry_run))),
+        Command::Reconcile => Ok(exit_code(adopt::reconcile::run(&config.volumes))),
+    }
+}
+
+/// The exit code of a command that succeeded or not.
+fn exit_code(success: bool) -> ExitCode {
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Serve the shares `config` declares until a shutdown signal.
+async fn run_server(config: ServerConfig) -> Result<()> {
     let shares = config.resolve_shares();
 
     let ServerConfig {
@@ -218,8 +272,9 @@ async fn main() -> Result<()> {
 
     for (name, share) in &shares {
         info!("Share '{}': {:?}", name, share.path);
-        report_names(name.clone(), share.path.clone());
     }
+    // Detached: serving never waits for the scans.
+    drop(adopt::reconcile::at_startup(&volumes));
 
     let middleware_config = middleware::MiddlewareConfig::from_app_config(
         &security_config,
@@ -244,40 +299,6 @@ async fn main() -> Result<()> {
         Shutdown::signals(),
     )
     .await
-}
-
-/// Scan the share at `path` in the background and log every name that breaks
-/// the name policy, without changing anything or delaying startup.
-///
-/// The scan runs on its own detached OS thread rather than tokio's blocking
-/// pool: dropping the runtime waits for every blocking task with no timeout,
-/// so a scan of a large share there would hold the process past its shutdown
-/// drain. Nothing waits for this thread; it ends with the process.
-fn report_names(share: String, path: PathBuf) {
-    let spawned = std::thread::Builder::new()
-        .name(format!("name-scan-{share}"))
-        .spawn({
-            let share = share.clone();
-            move || match names::scan(&path) {
-                Ok(findings) => {
-                    for finding in &findings {
-                        warn!("Share '{}': {}", share, finding);
-                    }
-                    info!(
-                        "Share '{}': name scan found {} problem(s)",
-                        share,
-                        findings.len()
-                    );
-                }
-                Err(e) => warn!(
-                    "Share '{}': name scan could not read {:?}: {}",
-                    share, path, e
-                ),
-            }
-        });
-    if let Err(e) = spawned {
-        warn!("Share '{}': could not start the name scan: {}", share, e);
-    }
 }
 
 /// The transport settings every server generation is given.
@@ -471,6 +492,28 @@ mod tests {
             config::NetworkConfig::default().max_request_size,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_parse_command() {
+        let parse = |args: &[&str]| {
+            parse_command(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).ok()
+        };
+        assert_eq!(parse(&[]), Some(Command::Serve));
+        assert_eq!(parse(&["adopt"]), Some(Command::Adopt { dry_run: false }));
+        assert_eq!(parse(&["reconcile"]), Some(Command::Reconcile));
+        assert_eq!(
+            parse(&["adopt", "--dry-run"]),
+            Some(Command::Adopt { dry_run: true })
+        );
+        for bad in [
+            &["--dry-run"][..],
+            &["adopt", "-n"],
+            &["adopt", "x", "y"],
+            &["serve"],
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
     }
 
     fn app(shares: HashMap<String, config::Share>) -> App {

@@ -109,7 +109,7 @@ pub trait Vfs: Send + Sync + Clone + 'static {
     /// Implementations can stream entries as they are read from the backend.
     ///
     /// An entry whose name is not UTF-8 is omitted and logged, never renamed:
-    /// a client could not name it back. The adoption scan (`names::scan`)
+    /// a client could not name it back. The adoption scan (`adopt::scan`)
     /// reports it.
     fn read_dir(
         &self,
@@ -123,14 +123,18 @@ pub trait Vfs: Send + Sync + Clone + 'static {
 
     /// Create all parent directories for a path if they don't exist
     ///
-    /// Similar to `mkdir -p` on Unix systems. Fails with
+    /// Similar to `mkdir -p` on Unix systems. A local directory is created
+    /// with the mode adoption keeps (`adopt::DIR_MODE`), narrowed by the
+    /// process's umask. Fails with
     /// [`VfsError::BadName`], creating nothing, when the name of any directory
     /// it would create breaks the name policy (`names::check`).
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = Result<(), VfsError>> + Send;
 
     /// Write data to a file, creating it if it doesn't exist
     ///
-    /// Fails with [`VfsError::BadName`] when the file's name breaks the name
+    /// A new local file is created with the mode adoption keeps
+    /// (`adopt::FILE_MODE`), narrowed by the process's umask; an existing
+    /// file keeps its mode. Fails with [`VfsError::BadName`] when the file's name breaks the name
     /// policy (`names::check`).
     fn write(
         &self,

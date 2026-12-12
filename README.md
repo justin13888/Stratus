@@ -87,7 +87,8 @@ The rewriting run fails on purpose; review the diff, commit it, and run the test
 2. Generate self-signed TLS certificates: `openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=localhost" && chmod 644 key.pem cert.pem && mv *.pem stratus/`
 3. Copy the example config and create its share folder: `cp stratus/config.example.toml stratus/config.toml && mkdir -p stratus/test/files`.
 4. (Optional) Edit `stratus/config.toml` to customize your server settings. It declares volumes and shares; an unknown option stops startup.
-5. Start development server: `cd stratus && systemfd --no-pid -s 8443 -- cargo watch -x run`
+5. Adopt the volume: `cd stratus && cargo run -- adopt --dry-run` reports what adoption would change, and `cargo run -- adopt` fixes every owner and mode (files 0640, directories 0750) and creates the volume's reserved `.stratus/` folder. Symlinks, hard links, special files and non-UTF-8 names are refused and must be resolved by hand. Once adopted, the server reconciles the volume at startup, and `cargo run -- reconcile` does it on demand: any drift is an error.
+6. Start development server: `cd stratus && systemfd --no-pid -s 8443 -- cargo watch -x run`
 
 Test with curl (the server speaks HTTP/2 over TLS only):
 

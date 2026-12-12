@@ -2119,6 +2119,7 @@ dependencies = [
  "proptest",
  "rcgen",
  "rusqlite",
+ "rustix",
  "serde",
  "socket2 0.5.10",
  "tempfile",
