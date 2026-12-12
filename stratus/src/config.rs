@@ -179,8 +179,9 @@ pub struct NetworkConfig {
     #[serde(default = "default_request_timeout")]
     pub request_timeout: u64,
 
-    /// Largest upload body accepted, whatever the share allows (bytes). An
-    /// upload is held in memory while it is received.
+    /// Largest upload body accepted (bytes). This is the only upload size
+    /// cap: shares carry no limit of their own. An upload is held in memory
+    /// while it is received.
     #[serde(default = "default_max_request_size")]
     pub max_request_size: u64,
 
