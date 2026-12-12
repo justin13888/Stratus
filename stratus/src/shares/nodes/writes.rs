@@ -19,7 +19,10 @@
 //! A new file is created empty (`children`), then written like any other.
 //!
 //! The journal lives as long as its lease: releasing the lease, or losing it
-//! to expiry or a restart, discards what was not committed.
+//! to expiry or a restart, discards what was not committed. A commit is
+//! crash-safe: once it passes its commit point, a crash leaves the write for
+//! the next start to finish (`vfs::journal::recover`), and before it, the
+//! file untouched.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -47,7 +50,7 @@ use crate::shares::authz::Access;
 use crate::shares::directory::EntryKind;
 use crate::shares::{LocalShares, record_share_request};
 use crate::vfs::beneath::{Kind, Meta};
-use crate::vfs::journal::{Journal, RangeError, Ranges};
+use crate::vfs::journal::{Journal, RangeError, Ranges, Target};
 
 /// The largest size a file may be written to: the largest offset the
 /// filesystem's interfaces take.
@@ -730,7 +733,14 @@ pub async fn commit_write(
                 return Err(WriteError::RangesMismatch);
             }
             let outcome = match &applied {
-                Some(w) => w.journal.apply(&w.ranges, &file, request.size),
+                Some(w) => {
+                    let at = Target {
+                        root: share.path.clone(),
+                        names: names.clone(),
+                    };
+                    w.journal.commit(&w.ranges, &file, request.size, &at)
+                }
+                // Setting the length alone changes the file in one step.
                 None => file.set_len(request.size).and_then(|()| file.sync_all()),
             };
             outcome.map_err(|e| {

@@ -276,6 +276,43 @@ fn exit_code(success: bool) -> ExitCode {
 }
 
 /// Serve the shares `config` declares until a shutdown signal.
+/// Finish or discard every write journal a previous run left in `dirs`
+/// (`vfs::journal::recover`). Fails, so the server does not start, where a
+/// committed write could not be finished: its file may hold part of it.
+fn recover_journals(dirs: &[PathBuf]) -> Result<()> {
+    let mut dirs: Vec<&PathBuf> = dirs.iter().collect();
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        let recovered = vfs::journal::recover(dir, open_for_recovery)
+            .map_err(|e| eyre!("Failed to recover the write journals in {:?}: {}", dir, e))?;
+        if !recovered.kept.is_empty() {
+            return Err(eyre!(
+                "Committed writes in {:?} could not be finished, and their files may hold \
+                 part of them: {:?}. Fix what the log names and start again.",
+                dir,
+                recovered.kept
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Open the file a commit record names for recovery to write, beneath its
+/// share's root as every write is. A file that is gone, or no longer a
+/// regular file, is `NotFound`; a root that cannot be opened is not, so a
+/// volume missing its share keeps its writes.
+fn open_for_recovery(root: &Path, names: &[Vec<u8>]) -> std::io::Result<std::fs::File> {
+    let root = vfs::beneath::Root::open(root)
+        .map_err(|e| std::io::Error::other(format!("the share's root: {e}")))?;
+    match root.open_file_for_write(names) {
+        Ok(Ok((file, _))) => Ok(file),
+        Ok(Err(_)) => Err(std::io::ErrorKind::NotFound.into()),
+        Err(e) if vfs::beneath::is_gone(&e) => Err(std::io::ErrorKind::NotFound.into()),
+        Err(e) => Err(e),
+    }
+}
+
 async fn run_server(config: ServerConfig) -> Result<()> {
     let shares = config.resolve_shares();
 
@@ -354,6 +391,12 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     for (name, share) in &shares {
         info!("Share '{}': {:?}", name, share.path);
     }
+    // Before the scans and before serving: no file is read, listed or written
+    // while a write committed before a crash is part-way into it.
+    let journal_dirs: Vec<PathBuf> = shares.values().map(|s| s.journals.clone()).collect();
+    tokio::task::spawn_blocking(move || recover_journals(&journal_dirs))
+        .await
+        .map_err(|e| eyre!("Recovering the write journals failed to run: {e}"))??;
     // Detached: serving never waits for the scans.
     drop(adopt::reconcile::at_startup(&volumes));
 
@@ -569,6 +612,90 @@ mod tests {
     use super::*;
     use crate::middleware::MiddlewareConfig;
     use crate::test_utils::share_at;
+
+    /// A share at `<dir>/share` holding `sub/file` with `old`, and a write
+    /// of `new` over it committed, then stopped at the commit point as a
+    /// crash stops it. Answers the journal folder.
+    async fn crashed_commit(dir: &Path, old: &[u8], new: &'static [u8]) -> PathBuf {
+        use vfs::journal::{Journal, Ranges, Step, Target};
+
+        std::fs::create_dir_all(dir.join("share/sub")).unwrap();
+        std::fs::write(dir.join("share/sub/file"), old).unwrap();
+        let journals = dir.join("journal");
+        let journal = Journal::create(&journals, "j").unwrap();
+        let body = futures::stream::iter([Ok::<_, String>(bytes::Bytes::from_static(new))]);
+        journal
+            .write_range(0, new.len() as u64, body)
+            .await
+            .unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("share/sub/file"))
+            .unwrap();
+        let at = Target {
+            root: dir.join("share"),
+            names: vec![b"sub".to_vec(), b"file".to_vec()],
+        };
+        let ranges = Ranges::covering([(0, new.len() as u64)]);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            journal.commit_observed(&ranges, &file, new.len() as u64, &at, &mut |step| {
+                assert!(step != Step::Committed, "crashed at the commit point");
+            })
+        }));
+        assert!(crashed.is_err());
+        journals
+    }
+
+    /// Startup finishes a write committed before a crash, beneath the
+    /// share's root, and refuses to start where it cannot.
+    #[tokio::test]
+    async fn test_startup_finishes_committed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let journals = crashed_commit(dir.path(), b"old file", b"new").await;
+        recover_journals(&[journals.clone(), journals.clone()]).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("share/sub/file")).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read_dir(&journals).unwrap().count(), 0);
+
+        // A share root that cannot be opened keeps the write, and the server
+        // does not start.
+        let dir = tempfile::tempdir().unwrap();
+        let journals = crashed_commit(dir.path(), b"old file", b"new").await;
+        std::fs::rename(dir.path().join("share"), dir.path().join("away")).unwrap();
+        assert!(recover_journals(std::slice::from_ref(&journals)).is_err());
+        assert_eq!(std::fs::read_dir(&journals).unwrap().count(), 2);
+        std::fs::rename(dir.path().join("away"), dir.path().join("share")).unwrap();
+        recover_journals(std::slice::from_ref(&journals)).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("share/sub/file")).unwrap(),
+            b"new"
+        );
+    }
+
+    /// Recovery never follows a symlink swapped in on the way to the file:
+    /// the write is discarded, and what the symlink points at is untouched.
+    #[tokio::test]
+    async fn test_startup_recovery_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let journals = crashed_commit(dir.path(), b"old file", b"new").await;
+        std::fs::create_dir(dir.path().join("outside")).unwrap();
+        std::fs::write(dir.path().join("outside/file"), b"outside").unwrap();
+        std::fs::rename(dir.path().join("share/sub"), dir.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join("share/sub"))
+            .unwrap();
+        recover_journals(std::slice::from_ref(&journals)).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("outside/file")).unwrap(),
+            b"outside"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("moved/file")).unwrap(),
+            b"old file"
+        );
+        assert_eq!(std::fs::read_dir(&journals).unwrap().count(), 0);
+    }
 
     /// The router the default configuration builds.
     fn default_router() -> Sealed<App> {

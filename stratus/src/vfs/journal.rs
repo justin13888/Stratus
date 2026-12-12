@@ -5,13 +5,41 @@
 //! journal: a sparse file in the volume's reserved folder (on the share's
 //! filesystem), where every byte sits at the offset it has in the file. A
 //! range counts as acknowledged only once all of it is in the journal and
-//! synced. Commit copies the acknowledged ranges into the file, sets the
-//! file's length, and syncs it.
+//! synced.
 //!
-//! Nothing here makes a commit atomic against a crash, or recovers a journal
-//! at startup; that is #3's.
+//! # Commit, and what a crash leaves (#3)
 //!
-//! [`Journal::apply`] blocks: run it off the async runtime's worker threads.
+//! The journal is a redo log. [`Journal::commit`] works in this order:
+//!
+//! 1. Write a commit record beside the journal (`<name>.commit.pending`)
+//!    naming the file, its device and inode, the ranges and the new size,
+//!    and sync it.
+//! 2. Rename it to `<name>.commit` and sync the journal's directory. This is
+//!    the commit point: the record is durable, and nothing of the file has
+//!    changed yet.
+//! 3. Copy the ranges into the file, set its length, and sync the file. The
+//!    file's size is in its inode, so syncing the file covers it; no entry
+//!    of the file's directory changes.
+//! 4. Remove the record and sync the journal's directory, so a record whose
+//!    write finished never comes back to replay over a later one. Only then
+//!    is the commit acknowledged, and the journal removed.
+//!
+//! [`recover`], run at startup before anything is served, finishes every
+//! journal whose record exists, copying its ranges again (the copy only
+//! writes journal bytes at fixed offsets and sets a fixed length, so doing it
+//! twice is doing it once), and discards every journal without one: its file
+//! was never touched. A crash at any step leaves the old file or the new one,
+//! never a mix. A commit that fails with an I/O error past the commit point
+//! keeps its record and journal for the next start to finish.
+//!
+//! Where the filesystem could clone a file copy-on-write (a reflink), the
+//! journal is used all the same: a clone swapped in by rename would give the
+//! file a new inode, which changes its version, breaks its hard links and
+//! detaches its open readers, and the journal already copies only the bytes
+//! written, never the whole file.
+//!
+//! [`Journal::commit`] and [`recover`] block: run them off the async
+//! runtime's worker threads.
 //!
 //! A request can be dropped at any await: the request timeout fires, or the
 //! client resets its stream. Every write to a journal is positional and runs
@@ -19,18 +47,74 @@
 //! the file, so a write whose request was dropped still finishes before the
 //! next one starts, and never lands on top of a range sent after it.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::io::{self, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use tracing::warn;
+use serde::{Deserialize, Serialize};
+use tracing::{error, info, warn};
 
-/// How much of a journal [`Journal::apply`] copies at once.
+/// How much of a journal a commit copies at once.
 const COPY_CHUNK: usize = 1024 * 1024;
+
+/// What a journal's commit record is named: the journal's name and this.
+const RECORD_SUFFIX: &str = ".commit";
+
+/// What a commit record is named while it is written, before the commit
+/// point: the journal's name and this.
+const PENDING_SUFFIX: &str = ".commit.pending";
+
+/// The file a commit applies to, as recovery finds it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The share's root directory.
+    pub root: PathBuf,
+    /// The names leading from the root to the file.
+    pub names: Vec<Vec<u8>>,
+}
+
+/// What a commit record holds: everything recovery needs to finish the
+/// write without the server's memory.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    /// The share's root, as bytes.
+    root: Vec<u8>,
+    names: Vec<Vec<u8>>,
+    /// The file's device and inode when the write committed, so recovery
+    /// never writes into another file that took its name since.
+    dev: u64,
+    ino: u64,
+    /// The ranges to copy, each `start..end`.
+    ranges: Vec<(u64, u64)>,
+    /// The file's length once committed.
+    size: u64,
+}
+
+/// A step of [`Journal::commit`], each reported once it is done. A crash
+/// after any of them leaves what [`recover`] finishes or discards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The pending record is written and synced; the commit point is not yet
+    /// passed.
+    Recorded,
+    /// The record is in place and its directory synced: the commit point.
+    Committed,
+    /// One chunk of a range is copied into the file.
+    Copied,
+    /// The file has its new length.
+    Sized,
+    /// The file is synced.
+    Synced,
+    /// The record is removed and its directory synced.
+    Released,
+}
 
 /// A set of byte ranges, each `start..end`, kept sorted, disjoint and
 /// merged where they touch.
@@ -118,7 +202,8 @@ pub enum RangeError {
 }
 
 /// One lease's journal: a sparse file holding each range it was sent at the
-/// offset the range has in the file. Removed when dropped.
+/// offset the range has in the file. Removed when dropped, unless a commit
+/// of it failed past the commit point, when it is kept for [`recover`].
 #[derive(Debug)]
 pub struct Journal {
     path: PathBuf,
@@ -126,6 +211,9 @@ pub struct Journal {
     /// Held by the write to `file` in flight, for as long as it runs, even
     /// once the request that started it is gone.
     io: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a commit record of this journal may be in place: set at the
+    /// commit point, cleared once the record is removed.
+    committed: AtomicBool,
 }
 
 impl Journal {
@@ -144,7 +232,20 @@ impl Journal {
             path,
             file: Arc::new(file),
             io: Arc::default(),
+            committed: AtomicBool::new(false),
         })
+    }
+
+    /// The journal's directory.
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    /// The journal's path with `suffix` appended to its name.
+    fn beside(&self, suffix: &str) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
     }
 
     /// Run `op` on the journal's file in a blocking task, once every write
@@ -206,38 +307,291 @@ impl Journal {
         Ok(())
     }
 
-    /// Copy `ranges` of the journal into `target` at the same offsets, set
-    /// `target`'s length to `size`, and sync it. Every range must end at or
-    /// before `size`; bytes no range covers keep what `target` held, or are
-    /// zero past its old end.
+    /// Copy `ranges` of the journal into `file`, the file `target` names, at
+    /// the same offsets, set its length to `size`, and sync it, in the order
+    /// the module describes, so a crash at any step leaves the old file or
+    /// the new one once [`recover`] runs. Every range must end at or before
+    /// `size`; bytes no range covers keep what `file` held, or are zero past
+    /// its old end.
+    ///
+    /// On an error before the commit point, `file` is untouched. On one
+    /// after it, the record and the journal are kept, and the next start
+    /// finishes the write.
     ///
     /// It takes no I/O lock: a write still in flight from a dropped request
     /// belongs to a range that is not acknowledged, and so lies outside
     /// `ranges`, which only acknowledged ranges may be.
-    pub fn apply(&self, ranges: &Ranges, target: &File, size: u64) -> io::Result<()> {
-        let mut buffer = vec![0; COPY_CHUNK];
-        for &(start, end) in ranges.as_slice() {
-            let mut at = start;
-            while at < end {
-                let n = usize::try_from(end - at).map_or(COPY_CHUNK, |left| left.min(COPY_CHUNK));
-                self.file.read_exact_at(&mut buffer[..n], at)?;
-                target.write_all_at(&buffer[..n], at)?;
-                at += n as u64;
+    pub fn commit(
+        &self,
+        ranges: &Ranges,
+        file: &File,
+        size: u64,
+        target: &Target,
+    ) -> io::Result<()> {
+        self.commit_observed(ranges, file, size, target, &mut |_| {})
+    }
+
+    /// [`Journal::commit`], calling `step` after each step it completes.
+    pub(crate) fn commit_observed(
+        &self,
+        ranges: &Ranges,
+        file: &File,
+        size: u64,
+        target: &Target,
+        step: &mut dyn FnMut(Step),
+    ) -> io::Result<()> {
+        let meta = file.metadata()?;
+        let record = Record {
+            root: target.root.as_os_str().as_bytes().to_vec(),
+            names: target.names.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ranges: ranges.as_slice().to_vec(),
+            size,
+        };
+        let (pending, committed) = (self.beside(PENDING_SUFFIX), self.beside(RECORD_SUFFIX));
+        let recorded = write_record(&pending, &record).and_then(|()| {
+            step(Step::Recorded);
+            std::fs::rename(&pending, &committed)
+        });
+        if let Err(e) = recorded {
+            if let Err(e) = std::fs::remove_file(&pending)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                warn!("Failed to remove the commit record {:?}: {}", pending, e);
+            }
+            return Err(e);
+        }
+        // The record is in place; from here a crash, or a failure, leaves the
+        // write for recovery to finish.
+        self.committed.store(true, Ordering::SeqCst);
+        let finished = (|| {
+            sync_dir(self.dir())?;
+            step(Step::Committed);
+            apply(&self.file, &record, file, step)?;
+            std::fs::remove_file(&committed)?;
+            sync_dir(self.dir())?;
+            step(Step::Released);
+            Ok(())
+        })();
+        match finished {
+            Ok(()) => {
+                self.committed.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => {
+                error!(
+                    "A commit of the write journal {:?} failed past its commit point; \
+                     the next start finishes it: {}",
+                    self.path, e
+                );
+                Err(e)
             }
         }
-        target.set_len(size)?;
-        target.sync_all()
     }
 }
 
 impl Drop for Journal {
     fn drop(&mut self) {
+        if self.committed.load(Ordering::SeqCst) {
+            // Its record names it: recovery needs both.
+            return;
+        }
         if let Err(e) = std::fs::remove_file(&self.path)
             && e.kind() != io::ErrorKind::NotFound
         {
             warn!("Failed to remove the write journal {:?}: {}", self.path, e);
         }
     }
+}
+
+/// Write `record` to a new file at `path`, readable only by the server's
+/// user, and sync it.
+fn write_record(path: &Path, record: &Record) -> io::Result<()> {
+    let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()
+}
+
+/// Sync the directory at `path`, so the entries made or removed in it are
+/// durable.
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Copy the ranges `record` names from `journal` into `file`, set its
+/// length, and sync it. Doing it again after it finished, or after a crash
+/// part-way, leaves the same file.
+fn apply(
+    journal: &File,
+    record: &Record,
+    file: &File,
+    step: &mut dyn FnMut(Step),
+) -> io::Result<()> {
+    let mut buffer = vec![0; COPY_CHUNK];
+    for &(start, end) in &record.ranges {
+        let mut at = start;
+        while at < end {
+            let n = usize::try_from(end - at).map_or(COPY_CHUNK, |left| left.min(COPY_CHUNK));
+            journal.read_exact_at(&mut buffer[..n], at)?;
+            file.write_all_at(&buffer[..n], at)?;
+            at += n as u64;
+            step(Step::Copied);
+        }
+    }
+    file.set_len(record.size)?;
+    step(Step::Sized);
+    file.sync_all()?;
+    step(Step::Synced);
+    Ok(())
+}
+
+/// What [`recover`] did with the journals it found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Recovered {
+    /// Committed writes finished.
+    pub finished: usize,
+    /// Journals discarded: never committed, or committed to a file that is
+    /// gone or was replaced.
+    pub discarded: usize,
+    /// Commit records that could not be finished, kept with their journals:
+    /// their files may be part-way to the new contents.
+    pub kept: Vec<PathBuf>,
+}
+
+/// Finish or discard every journal in `dir`, as a previous run left them:
+/// one with a commit record is finished, one without is removed, never
+/// either half. Run it before anything is served from the files they apply
+/// to.
+///
+/// `open` opens the file a record names for writing, from the share's root
+/// and the names under it. An error of kind [`io::ErrorKind::NotFound`]
+/// means the file is gone, and its write is discarded; any other keeps the
+/// record and its journal, to try again at the next start. A file that is
+/// not the one the write committed to, by device and inode, is never
+/// written.
+pub fn recover(
+    dir: &Path,
+    open: impl Fn(&Path, &[Vec<u8>]) -> io::Result<File>,
+) -> io::Result<Recovered> {
+    let mut recovered = Recovered::default();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(recovered),
+        Err(e) => return Err(e),
+    };
+    let (mut records, mut others) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            warn!(
+                "Leaving {:?} in the write journal folder: not a file",
+                entry.path()
+            );
+            continue;
+        }
+        let name = entry.file_name();
+        match strip_suffix(&name, RECORD_SUFFIX) {
+            Some(journal) => records.push((entry.path(), dir.join(journal))),
+            None => others.push(entry.path()),
+        }
+    }
+    // Each record's journal is the record's to finish or keep, never the
+    // sweep's below.
+    let named: Vec<PathBuf> = records.iter().map(|(_, journal)| journal.clone()).collect();
+    for (record, journal) in records {
+        match finish(&record, &journal, &open) {
+            Ok(true) => recovered.finished += 1,
+            Ok(false) => recovered.discarded += 1,
+            Err(e) => {
+                error!(
+                    "Failed to finish the committed write {:?}; it is kept: {}",
+                    record, e
+                );
+                recovered.kept.push(record);
+            }
+        }
+    }
+    // Journals no record names were never committed; their files were never
+    // touched. A pending record never reached the commit point.
+    for path in others {
+        if named.contains(&path) {
+            continue;
+        }
+        let pending = strip_suffix(path.as_os_str(), PENDING_SUFFIX).is_some();
+        std::fs::remove_file(&path)?;
+        if !pending {
+            recovered.discarded += 1;
+        }
+    }
+    sync_dir(dir)?;
+    if recovered != Recovered::default() {
+        info!(
+            "Write journals in {:?}: {} finished, {} discarded, {} kept",
+            dir,
+            recovered.finished,
+            recovered.discarded,
+            recovered.kept.len()
+        );
+    }
+    Ok(recovered)
+}
+
+/// Finish the committed write `record` names, from `journal`, then remove
+/// both. Answers whether it was finished, rather than discarded because its
+/// file is gone or replaced.
+fn finish(
+    record_path: &Path,
+    journal_path: &Path,
+    open: &impl Fn(&Path, &[Vec<u8>]) -> io::Result<File>,
+) -> io::Result<bool> {
+    let record: Record =
+        serde_json::from_slice(&std::fs::read(record_path)?).map_err(io::Error::other)?;
+    let journal = File::open(journal_path)?;
+    let root = PathBuf::from(OsString::from_vec(record.root.clone()));
+    let finished = match open(&root, &record.names) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if (meta.dev(), meta.ino()) == (record.dev, record.ino) {
+                apply(&journal, &record, &file, &mut |_| {})?;
+                true
+            } else {
+                warn!(
+                    "Discarding the committed write {:?}: its file was replaced",
+                    record_path
+                );
+                false
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            warn!(
+                "Discarding the committed write {:?}: its file is gone",
+                record_path
+            );
+            false
+        }
+        Err(e) => return Err(e),
+    };
+    // The record goes first, and durably: a journal without one is only ever
+    // discarded.
+    std::fs::remove_file(record_path)?;
+    sync_dir(record_path.parent().unwrap_or_else(|| Path::new(".")))?;
+    std::fs::remove_file(journal_path)?;
+    Ok(finished)
+}
+
+/// `name` without `suffix`, where it ends in it and is more than it.
+fn strip_suffix<'a>(name: &'a OsStr, suffix: &str) -> Option<&'a OsStr> {
+    name.as_bytes()
+        .strip_suffix(suffix.as_bytes())
+        .filter(|stem| !stem.is_empty())
+        .map(OsStr::from_bytes)
 }
 
 #[cfg(test)]
@@ -324,19 +678,303 @@ mod tests {
         let target_path = dir.path().join("target");
         std::fs::write(&target_path, b"0123456789").unwrap();
         let target = OpenOptions::new().write(true).open(&target_path).unwrap();
+        let at = Target {
+            root: dir.path().to_path_buf(),
+            names: vec![b"target".to_vec()],
+        };
         journal
-            .apply(&Ranges::covering([(2, 6), (8, 10)]), &target, 12)
+            .commit(&Ranges::covering([(2, 6), (8, 10)]), &target, 12, &at)
             .unwrap();
         assert_eq!(std::fs::read(&target_path).unwrap(), b"01abcd67yz\0\0");
+        // A commit leaves no record behind.
+        assert_eq!(std::fs::read_dir(&journals).unwrap().count(), 1);
         // Only the ranges given are applied, and a shorter size truncates.
         std::fs::write(&target_path, b"0123456789").unwrap();
         journal
-            .apply(&Ranges::covering([(8, 9)]), &target, 9)
+            .commit(&Ranges::covering([(8, 9)]), &target, 9, &at)
             .unwrap();
         assert_eq!(std::fs::read(&target_path).unwrap(), b"01234567y");
 
         drop(journal);
         assert_eq!(std::fs::read_dir(&journals).unwrap().count(), 0);
+    }
+
+    /// Open `names` under `root` for writing, as the server does without the
+    /// beneath guard, which these tests do not exercise.
+    fn open_plain(root: &Path, names: &[Vec<u8>]) -> io::Result<File> {
+        let mut path = root.to_path_buf();
+        for name in names {
+            path.push(OsStr::from_bytes(name));
+        }
+        OpenOptions::new().write(true).open(path)
+    }
+
+    /// The file a crash test writes: three ranges, one spanning several copy
+    /// chunks, over an old file, which the write also extends.
+    struct CrashCase {
+        dir: PathBuf,
+    }
+
+    impl CrashCase {
+        const RANGES: [(u64, u64); 3] = [
+            (0, 10),
+            (COPY_CHUNK as u64 - 5, 2 * COPY_CHUNK as u64 + 7),
+            (3 * COPY_CHUNK as u64, 3 * COPY_CHUNK as u64 + 3),
+        ];
+        const SIZE: u64 = 3 * COPY_CHUNK as u64 + 100;
+
+        fn journals(&self) -> PathBuf {
+            self.dir.join("journal")
+        }
+
+        fn target(&self) -> PathBuf {
+            self.dir.join("file")
+        }
+
+        fn old_contents() -> Vec<u8> {
+            (0..2 * COPY_CHUNK + 11).map(|i| (i % 251) as u8).collect()
+        }
+
+        fn new_contents() -> Vec<u8> {
+            let mut new = Self::old_contents();
+            new.resize(Self::SIZE as usize, 0);
+            for (start, end) in Self::RANGES {
+                for byte in &mut new[start as usize..end as usize] {
+                    *byte = b'n';
+                }
+            }
+            new
+        }
+
+        /// Journal the write, and commit it, calling `step` after each step.
+        async fn run(&self, step: &mut dyn FnMut(Step)) -> io::Result<()> {
+            let journal = Journal::create(&self.journals(), "j")?;
+            for (start, end) in Self::RANGES {
+                let body = vec![b'n'; (end - start) as usize];
+                let frames = futures::stream::iter([Ok::<_, String>(Bytes::from(body))]);
+                journal
+                    .write_range(start, end - start, frames)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            let file = OpenOptions::new().write(true).open(self.target())?;
+            let at = Target {
+                root: self.dir.clone(),
+                names: vec![b"file".to_vec()],
+            };
+            journal.commit_observed(
+                &Ranges::covering(Self::RANGES),
+                &file,
+                Self::SIZE,
+                &at,
+                step,
+            )
+        }
+    }
+
+    /// The step [`crash_child`] dies at: 0 before the commit starts, n at the
+    /// n-th step the commit reports.
+    const CRASH_AT: &str = "STRATUS_TEST_JOURNAL_CRASH_AT";
+    /// The folder [`crash_child`] writes in.
+    const CRASH_DIR: &str = "STRATUS_TEST_JOURNAL_CRASH_DIR";
+
+    /// Kill this process at once: no destructor, buffer flush or further
+    /// system call runs, as when the server is killed.
+    fn die() -> ! {
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+            .expect("the process could not kill itself");
+        unreachable!("the process outlived SIGKILL")
+    }
+
+    /// Run in its own process by
+    /// `test_a_crash_at_any_step_leaves_the_old_or_the_new_file`, which
+    /// names the step to die at; does nothing when run otherwise.
+    #[tokio::test]
+    #[ignore = "run in its own process by the crash test"]
+    async fn crash_child() {
+        let (Ok(at), Ok(dir)) = (std::env::var(CRASH_AT), std::env::var(CRASH_DIR)) else {
+            return;
+        };
+        let at: usize = at.parse().unwrap();
+        let case = CrashCase {
+            dir: PathBuf::from(dir),
+        };
+        let mut steps = 0;
+        let mut step = |_: Step| {
+            steps += 1;
+            if steps == at {
+                die();
+            }
+        };
+        if at == 0 {
+            // Journaled, never committed: the client or the server died
+            // before the commit.
+            let journal = Journal::create(&case.journals(), "j").unwrap();
+            journal
+                .write_range(
+                    0,
+                    1,
+                    futures::stream::iter([Ok::<_, String>(Bytes::from_static(b"n"))]),
+                )
+                .await
+                .unwrap();
+            die();
+        }
+        case.run(&mut step).await.unwrap();
+    }
+
+    /// Killing the server at every step of a commit, then recovering as the
+    /// next start does, leaves the old file before the commit point and the
+    /// new one from it on: never a mix, and no journal left behind.
+    #[test]
+    fn test_a_crash_at_any_step_leaves_the_old_or_the_new_file() {
+        let (old, new) = (CrashCase::old_contents(), CrashCase::new_contents());
+        let mut completed_at = None;
+        for at in 0..64 {
+            let dir = tempfile::tempdir().unwrap();
+            let case = CrashCase {
+                dir: dir.path().to_path_buf(),
+            };
+            std::fs::write(case.target(), &old).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "vfs::journal::tests::crash_child",
+                    "--exact",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(CRASH_AT, at.to_string())
+                .env(CRASH_DIR, dir.path())
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            let killed = std::os::unix::process::ExitStatusExt::signal(&status) == Some(9);
+            assert!(
+                killed || status.success(),
+                "step {at}: the child failed: {status}"
+            );
+
+            let recovered = recover(&case.journals(), open_plain).unwrap();
+            assert!(recovered.kept.is_empty(), "step {at}: {recovered:?}");
+            let contents = std::fs::read(case.target()).unwrap();
+            // 0 dies before the commit, 1 after the pending record: both
+            // before the commit point.
+            let expected = if killed && at <= 1 { &old } else { &new };
+            assert!(
+                contents == *expected,
+                "step {at}: the file is {} after recovery",
+                if contents == old {
+                    "the old one"
+                } else if contents == new {
+                    "the new one"
+                } else {
+                    "a mix"
+                }
+            );
+            assert_eq!(
+                std::fs::read_dir(case.journals()).unwrap().count(),
+                0,
+                "step {at}: a journal was left behind"
+            );
+            if status.success() {
+                completed_at = Some(at);
+                break;
+            }
+        }
+        // Before the commit, then the pending record, the commit point, four
+        // chunks copied, the length, the sync and the release: ten deaths.
+        assert_eq!(completed_at, Some(10), "the commit did not run every step");
+    }
+
+    /// A commit that fails past its commit point keeps its record and
+    /// journal, and recovery finishes it.
+    #[tokio::test]
+    async fn test_a_commit_failing_past_its_commit_point_is_finished_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let case = CrashCase {
+            dir: dir.path().to_path_buf(),
+        };
+        std::fs::write(case.target(), CrashCase::old_contents()).unwrap();
+        let mut copied = 0;
+        let mut step = |step| {
+            if step == Step::Copied {
+                copied += 1;
+                assert!(copied < 2, "the disk failed mid-copy");
+            }
+        };
+        let failed = std::panic::AssertUnwindSafe(case.run(&mut step));
+        assert!(futures::FutureExt::catch_unwind(failed).await.is_err());
+        let left = std::fs::read(case.target()).unwrap();
+        assert!(left != CrashCase::old_contents() && left != CrashCase::new_contents());
+
+        let recovered = recover(&case.journals(), open_plain).unwrap();
+        assert_eq!(
+            recovered,
+            Recovered {
+                finished: 1,
+                ..Recovered::default()
+            }
+        );
+        assert_eq!(
+            std::fs::read(case.target()).unwrap(),
+            CrashCase::new_contents()
+        );
+        assert_eq!(std::fs::read_dir(case.journals()).unwrap().count(), 0);
+    }
+
+    /// A committed write whose file is gone, or was replaced by another under
+    /// its name, is discarded without writing anything; one whose file cannot
+    /// be opened, or whose record cannot be read, is kept.
+    #[tokio::test]
+    async fn test_recovery_writes_only_the_file_the_write_committed_to() {
+        let committed = || async {
+            let dir = tempfile::tempdir().unwrap();
+            let case = CrashCase {
+                dir: dir.path().to_path_buf(),
+            };
+            std::fs::write(case.target(), CrashCase::old_contents()).unwrap();
+            let mut step = |step| assert!(step != Step::Committed, "crashed at the commit point");
+            let failed = std::panic::AssertUnwindSafe(case.run(&mut step));
+            assert!(futures::FutureExt::catch_unwind(failed).await.is_err());
+            (dir, case)
+        };
+
+        let (_dir, case) = committed().await;
+        std::fs::remove_file(case.target()).unwrap();
+        let recovered = recover(&case.journals(), open_plain).unwrap();
+        assert_eq!(recovered.discarded, 1, "{recovered:?}");
+        assert_eq!(std::fs::read_dir(case.journals()).unwrap().count(), 0);
+
+        let (_dir, case) = committed().await;
+        std::fs::remove_file(case.target()).unwrap();
+        std::fs::write(case.target(), b"another").unwrap();
+        let recovered = recover(&case.journals(), open_plain).unwrap();
+        assert_eq!(recovered.discarded, 1, "{recovered:?}");
+        assert_eq!(std::fs::read(case.target()).unwrap(), b"another");
+
+        let (_dir, case) = committed().await;
+        let refused = |_: &Path, _: &[Vec<u8>]| -> io::Result<File> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+        let recovered = recover(&case.journals(), refused).unwrap();
+        assert_eq!(recovered.kept.len(), 1, "{recovered:?}");
+        // Kept whole, for the next start to finish.
+        assert_eq!(std::fs::read_dir(case.journals()).unwrap().count(), 2);
+        let recovered = recover(&case.journals(), open_plain).unwrap();
+        assert_eq!(recovered.finished, 1, "{recovered:?}");
+        assert_eq!(
+            std::fs::read(case.target()).unwrap(),
+            CrashCase::new_contents()
+        );
+
+        let (_dir, case) = committed().await;
+        std::fs::write(case.journals().join("j.commit"), b"{").unwrap();
+        let recovered = recover(&case.journals(), open_plain).unwrap();
+        assert_eq!(recovered.kept.len(), 1, "{recovered:?}");
+        assert_eq!(
+            std::fs::read(case.target()).unwrap(),
+            CrashCase::old_contents()
+        );
     }
 
     #[tokio::test]
