@@ -19,6 +19,7 @@
 
 pub mod feed;
 pub mod index;
+pub mod leases;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -279,12 +280,12 @@ fn parse_id(text: &str) -> Result<NodeId, NodeError> {
 
 /// Run the blocking `f`, which reads the filesystem and the state store, off
 /// the async runtime's workers.
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, NodeError> + Send + 'static,
-) -> Result<T, NodeError> {
+async fn blocking<T: Send + 'static, E: From<ShareError> + Send + 'static>(
+    f: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E> {
     tokio::task::spawn_blocking(f).await.map_err(|e| {
         error!("A node operation failed to run: {}", e);
-        NodeError::Share(ShareError::Internal)
+        E::from(ShareError::Internal)
     })?
 }
 
@@ -324,7 +325,17 @@ fn home_key(name: &str, home: &str) -> String {
 
 impl Share {
     async fn authorize(state: &LocalShares, user: &User, name: &str) -> Result<Self, ShareError> {
-        let share = authorized_share(state, user, name, Access::Read).await?;
+        Self::authorize_for(state, user, name, Access::Read).await
+    }
+
+    /// The share `name`, where `user` holds `access` on it.
+    async fn authorize_for(
+        state: &LocalShares,
+        user: &User,
+        name: &str,
+        access: Access,
+    ) -> Result<Self, ShareError> {
+        let share = authorized_share(state, user, name, access).await?;
         Ok(Self {
             name: name.to_string(),
             key: index_key(state, name, &share.path),

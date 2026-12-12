@@ -25,7 +25,6 @@ mod auth;
 mod config;
 mod db;
 mod errors;
-#[expect(dead_code, reason = "the lease endpoints come with the next change")]
 mod leases;
 mod logging;
 mod metrics;
@@ -177,6 +176,9 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
             shares::nodes::lookup_child,
             shares::nodes::read_content,
             shares::nodes::feed::watch_changes,
+            shares::nodes::leases::acquire_lease,
+            shares::nodes::leases::renew_lease,
+            shares::nodes::leases::release_lease,
             shares::list_grants,
             shares::set_grant,
             shares::revoke_grant,

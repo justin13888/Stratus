@@ -27,7 +27,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kynos::prelude::*;
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 
 use crate::db::{DbError, Store};
 use crate::shares::nodes::index::{self, MalformedId, NodeId};
@@ -36,7 +38,8 @@ use crate::shares::nodes::index::{self, MalformedId, NodeId};
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 
 /// What a lease lets its holder do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Schema, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// Read a file; many may hold one at once.
     Shared,
