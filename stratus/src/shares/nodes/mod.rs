@@ -8,7 +8,8 @@
 //! reached entry's parent and name; what an entry holds is always read from
 //! the filesystem.
 //!
-//! An ID outlives renames of nothing: once the filesystem no longer holds an
+//! An entry moved or renamed through the API (`tree`) keeps its ID, and so
+//! does everything in it. Otherwise, once the filesystem no longer holds an
 //! entry under the parent and name its ID was given for, the ID is retired,
 //! with every ID under it, and the share's index epoch moves forward. An
 //! unknown or retired ID answers a distinct 410 problem carrying the current
@@ -17,11 +18,15 @@
 //! Every response describing an entry carries the share's epoch and the
 //! entry's version, which changes whenever its contents or metadata do.
 //!
-//! Entries are created, and files written, through `writes`.
+//! Entries are created, and files written, through `writes`; directories are
+//! made and entries moved through `tree`, and deleted into the trash through
+//! `trash`.
 
 pub mod feed;
 pub mod index;
 pub mod leases;
+pub mod trash;
+pub mod tree;
 pub mod writes;
 
 use std::ffi::OsStr;
@@ -299,6 +304,8 @@ struct Share {
     /// What the node index keys this share's entries by ([`index_key`]).
     key: String,
     path: PathBuf,
+    /// The root of the share's volume, whose reserved folder holds its trash.
+    volume: PathBuf,
     /// Where the share's write journals are kept.
     journals: PathBuf,
     store: Arc<Store>,
@@ -345,6 +352,7 @@ impl Share {
             name: name.to_string(),
             key: index_key(state, name, &share.path),
             path: share.path,
+            volume: share.volume,
             journals: share.journals,
             store: state.store.clone(),
         })

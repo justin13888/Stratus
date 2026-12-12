@@ -78,6 +78,10 @@ pub struct ServerConfig {
     #[serde(default)]
     pub sessions: SessionsConfig,
 
+    /// How long deleted entries are kept in their volume's trash
+    #[serde(default)]
+    pub trash: TrashConfig,
+
     /// The volumes shares live on, by name
     #[serde(default)]
     pub volumes: BTreeMap<String, VolumeConfig>,
@@ -311,6 +315,37 @@ pub struct SessionsConfig {
     pub identity_max_age: u64,
 }
 
+/// How long deleted entries are kept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrashConfig {
+    /// How many days an entry stays in the trash after it was deleted,
+    /// before it is purged for good. 0 keeps the trash forever.
+    #[serde(default = "default_trash_retention_days")]
+    pub retention_days: u64,
+}
+
+impl TrashConfig {
+    /// How long an entry stays in the trash, or none to keep it forever.
+    pub fn retention(&self) -> Option<std::time::Duration> {
+        (self.retention_days > 0).then(|| {
+            std::time::Duration::from_secs(self.retention_days.saturating_mul(24 * 60 * 60))
+        })
+    }
+}
+
+impl Default for TrashConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: default_trash_retention_days(),
+        }
+    }
+}
+
+fn default_trash_retention_days() -> u64 {
+    30
+}
+
 /// A volume: a directory tree Stratus serves shares from, declared as
 /// `[volumes.<name>]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +399,9 @@ pub struct Share {
     /// Whether this is the home share, which serves each caller the home in
     /// `path` that belongs to them, and takes no grants.
     pub homes: bool,
+    /// The root of the volume the share is on, whose reserved folder holds
+    /// the share's trash.
+    pub volume: PathBuf,
     /// Where the write journals of the share's files are kept: the
     /// [`JOURNAL_FOLDER`] of its volume's [`RESERVED_FOLDER`], on the same
     /// filesystem as the share.
@@ -782,6 +820,7 @@ impl ServerConfig {
                 Share {
                     path: volume.path.join(&share.folder),
                     homes: false,
+                    volume: volume.path.clone(),
                     journals: journals_of(&volume.path),
                 },
             ))
@@ -793,6 +832,7 @@ impl ServerConfig {
                 Share {
                     path: volume.path.join(folder),
                     homes: true,
+                    volume: volume.path.clone(),
                     journals: journals_of(&volume.path),
                 },
             ))
