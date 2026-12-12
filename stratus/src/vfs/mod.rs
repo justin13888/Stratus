@@ -30,7 +30,6 @@ pub struct VfsEntry {
 /// A file handle that can be read and seeked
 pub trait VfsFile: AsyncRead + AsyncSeek + Unpin + Send {
     /// Get the size of the file
-    #[allow(dead_code)]
     fn size(&self) -> impl Future<Output = Result<u64, VfsError>> + Send;
 }
 

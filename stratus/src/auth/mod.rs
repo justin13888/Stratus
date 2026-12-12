@@ -1,104 +1,106 @@
-mod basic;
-mod middleware;
-pub mod mtls;
-mod provider;
-pub mod rate_limit;
-mod user;
-mod watcher;
+//! Who is calling.
+//!
+//! The server has no way to establish an identity yet: Basic auth and mutual
+//! TLS user auth were removed by the roadmap (#15), and OpenID Connect sign-in
+//! is #5. Until it lands every request is anonymous, which share authorization
+//! treats as a guest: only `guest_ok` shares are readable and nothing is
+//! writable.
+//!
+//! [`Identity`] is the seam sign-in will fill. Handlers ask the context for it,
+//! so tests can stand a known user behind every request without a credential
+//! the API does not describe.
 
-#[cfg(test)]
-pub use middleware::AuthenticatedUser;
-pub use middleware::{AuthMiddleware, get_authenticated_user};
-pub use mtls::PeerCertificate;
-pub use provider::AuthProvider;
-pub use rate_limit::AuthRateLimiter;
-use tracing::{info, warn};
-pub use user::User;
+/// A caller the server has identified.
+///
+/// Built only by tests until OpenID Connect sign-in (#5) produces one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// Username
+    pub username: String,
+    /// User groups/roles
+    pub groups: Vec<String>,
+}
 
-use crate::{
-    auth::{basic::BasicAuthProvider, mtls::MtlsAuthProvider, user::ReloadableUserStore},
-    config::{AuthMethod, SecurityConfig},
-    errors::AuthError,
-};
-use eyre::Result;
-use std::sync::Arc;
-
-/// Creates an appropriate auth provider based on the security configuration
-pub fn create_auth_provider(
-    security_config: &SecurityConfig,
-) -> Result<Arc<dyn AuthProvider + Send + Sync>> {
-    if !security_config.auth_required {
-        return Ok(Arc::new(provider::NoAuth));
+impl User {
+    #[cfg(test)]
+    pub fn new(username: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            groups: Vec::new(),
+        }
     }
 
-    match security_config.auth_method {
-        AuthMethod::Basic => {
-            // Basic auth REQUIRES a user database file
-            let user_db_path = security_config.user_db_file.as_ref().ok_or_else(|| {
-                AuthError::UserDbNotFound(std::path::PathBuf::from(
-                    "users.toml (not specified in config)",
-                ))
-            })?;
+    #[cfg(test)]
+    pub fn with_groups(mut self, groups: Vec<String>) -> Self {
+        self.groups = groups;
+        self
+    }
 
-            // Load and validate user database at startup (fail fast)
-            let user_store = ReloadableUserStore::from_file(user_db_path)?;
+    /// Check if user is in a specific group
+    pub fn is_in_group(&self, group: &str) -> bool {
+        self.groups.iter().any(|g| g == group)
+    }
 
-            // Warn if user store is empty (would lock everyone out)
-            if user_store.is_empty() {
-                warn!(
-                    "User database {:?} is empty - no users will be able to authenticate!",
-                    user_db_path
-                );
-            } else {
-                info!(
-                    "Loaded {} user(s) from {:?}",
-                    user_store.len(),
-                    user_db_path
-                );
+    /// Check if user matches any of the specified users/groups
+    /// Supports '@' and '+' prefixes for group references, and also matches direct group names
+    pub fn matches_any(&self, users_or_groups: &[String]) -> bool {
+        users_or_groups.iter().any(|item| {
+            match item.strip_prefix('@').or_else(|| item.strip_prefix('+')) {
+                Some(group_name) => self.is_in_group(group_name),
+                None => item == &self.username || self.is_in_group(item),
             }
+        })
+    }
+}
 
-            let provider = BasicAuthProvider::new(user_store);
+/// How the server learns who a request comes from.
+#[derive(Debug, Clone, Default)]
+pub enum Identity {
+    /// No sign-in exists: every request is anonymous.
+    #[default]
+    Anonymous,
+    /// Every request comes from this user. Tests only: production has no
+    /// credential to establish one with.
+    #[cfg(test)]
+    Fixed(User),
+}
 
-            // Start file watcher for hot-reloading
-            let user_store_arc = provider.user_store();
-            let db_path = user_db_path.clone();
-
-            if let Err(e) = watcher::start_user_db_watcher(user_store_arc, db_path) {
-                warn!("Failed to start user database file watcher: {}", e);
-                warn!("User database will not be hot-reloaded on changes");
-            } else {
-                info!("Hot-reloading enabled for user database");
-            }
-
-            Ok(Arc::new(provider))
+impl Identity {
+    /// The caller, or `None` for an anonymous request.
+    pub fn caller(&self) -> Option<&User> {
+        match self {
+            Identity::Anonymous => None,
+            #[cfg(test)]
+            Identity::Fixed(user) => Some(user),
         }
-        AuthMethod::MutualTls => {
-            // mTLS: TLS-layer cert verification is handled by rustls (ClientCertMode::Required).
-            // This provider maps the peer certificate's identity to a user in the database.
-            let user_db_path = security_config.user_db_file.as_ref().ok_or_else(|| {
-                AuthError::UserDbNotFound(std::path::PathBuf::from(
-                    "users.toml (not specified in config)",
-                ))
-            })?;
+    }
+}
 
-            let user_store = ReloadableUserStore::from_file(user_db_path)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            if user_store.is_empty() {
-                warn!(
-                    "User database {:?} is empty - no mTLS clients will be able to authenticate!",
-                    user_db_path
-                );
-            } else {
-                info!(
-                    "Loaded {} user(s) from {:?} for mTLS auth",
-                    user_store.len(),
-                    user_db_path
-                );
-            }
+    #[test]
+    fn test_user_group_matching() {
+        let user = User::new("alice").with_groups(vec!["admin".to_string()]);
 
-            let provider = MtlsAuthProvider::new(user_store, security_config.mtls_user_mapping);
+        assert!(user.is_in_group("admin"));
+        assert!(!user.is_in_group("users"));
 
-            Ok(Arc::new(provider))
-        }
+        assert!(user.matches_any(&["@admin".to_string()]));
+        assert!(user.matches_any(&["+admin".to_string()]));
+        assert!(user.matches_any(&["admin".to_string()]));
+        assert!(user.matches_any(&["alice".to_string()]));
+        assert!(user.matches_any(&["bob".to_string(), "@admin".to_string()]));
+        assert!(!user.matches_any(&["bob".to_string(), "@users".to_string()]));
+
+        // An empty list grants nothing; authz decides the default.
+        assert!(!user.matches_any(&[]));
+    }
+
+    #[test]
+    fn test_anonymous_has_no_caller() {
+        assert!(Identity::Anonymous.caller().is_none());
+        assert!(Identity::default().caller().is_none());
     }
 }

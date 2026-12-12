@@ -36,9 +36,8 @@ pub fn init_logger(config: &LoggingConfig) -> Result<()> {
 
 /// Create an environment filter with fallback to configured level
 fn create_env_filter(log_level: &crate::config::LogLevel) -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(format!("stratus={log_level},tower_http=debug,axum=debug"))
-    })
+    EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(format!("stratus={log_level},kynos={log_level}")))
 }
 
 /// Initialize file-based logging

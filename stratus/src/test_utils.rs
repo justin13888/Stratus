@@ -3,50 +3,8 @@
 //! This module provides builder patterns and helper functions
 //! for creating test fixtures, making tests more readable and maintainable.
 
-use crate::auth::User;
-use crate::config::{AuthMethod, MtlsUserMapping, NetworkConfig, SecurityConfig, ShareConfig};
-use std::collections::HashMap;
+use crate::config::{NetworkConfig, ShareConfig};
 use std::path::PathBuf;
-
-/// Builder for creating `User` instances in tests
-pub struct UserBuilder {
-    username: String,
-    groups: Vec<String>,
-    metadata: HashMap<String, String>,
-}
-
-impl UserBuilder {
-    pub fn new(username: impl Into<String>) -> Self {
-        Self {
-            username: username.into(),
-            groups: Vec::new(),
-            metadata: HashMap::new(),
-        }
-    }
-
-    pub fn with_group(mut self, group: impl Into<String>) -> Self {
-        self.groups.push(group.into());
-        self
-    }
-
-    pub fn with_groups(mut self, groups: Vec<impl Into<String>>) -> Self {
-        self.groups = groups.into_iter().map(|g| g.into()).collect();
-        self
-    }
-
-    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.metadata.insert(key.into(), value.into());
-        self
-    }
-
-    pub fn build(self) -> User {
-        User {
-            username: self.username,
-            groups: self.groups,
-            metadata: self.metadata,
-        }
-    }
-}
 
 /// Builder for creating `ShareConfig` instances in tests
 pub struct ShareConfigBuilder {
@@ -169,75 +127,6 @@ impl ShareConfigBuilder {
     }
 }
 
-/// Builder for creating `SecurityConfig` instances in tests
-pub struct SecurityConfigBuilder {
-    auth_required: bool,
-    auth_method: AuthMethod,
-    user_db_file: Option<PathBuf>,
-    cors_enabled: bool,
-    cors_allowed_origins: Vec<String>,
-}
-
-impl SecurityConfigBuilder {
-    pub fn new() -> Self {
-        Self {
-            auth_required: true,
-            auth_method: AuthMethod::Basic,
-            user_db_file: None,
-            cors_enabled: false,
-            cors_allowed_origins: Vec::new(),
-        }
-    }
-
-    pub fn auth_required(mut self, required: bool) -> Self {
-        self.auth_required = required;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn auth_method(mut self, method: AuthMethod) -> Self {
-        self.auth_method = method;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn user_db_file(mut self, path: impl Into<PathBuf>) -> Self {
-        self.user_db_file = Some(path.into());
-        self
-    }
-
-    pub fn cors_enabled(mut self, enabled: bool) -> Self {
-        self.cors_enabled = enabled;
-        self
-    }
-
-    pub fn build(self) -> SecurityConfig {
-        SecurityConfig {
-            auth_required: self.auth_required,
-            auth_method: self.auth_method,
-            user_db_file: self.user_db_file,
-            cors_enabled: self.cors_enabled,
-            cors_allowed_origins: self.cors_allowed_origins,
-            hsts_enabled: true,
-            hsts_max_age: 63072000,
-            hsts_include_subdomains: true,
-            hsts_preload: false,
-            rate_limiting_enabled: false,
-            rate_limit: 60,
-            rate_limit_burst: 10,
-            trust_proxy_headers: false,
-            auth_lockout_threshold: 5,
-            auth_lockout_duration: 30,
-            auth_lockout_multiplier: 2.0,
-            auth_lockout_max_duration: 1800,
-            mtls_user_mapping: MtlsUserMapping::Cn,
-            compression_enabled: true,
-            compression_algorithms: vec![],
-            compression_min_size: 1024,
-        }
-    }
-}
-
 /// Builder for creating `NetworkConfig` instances in tests
 pub struct NetworkConfigBuilder {
     max_connections: usize,
@@ -289,49 +178,6 @@ impl NetworkConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_user_builder_basic() {
-        let user = UserBuilder::new("alice").build();
-
-        assert_eq!(user.username, "alice");
-        assert!(user.groups.is_empty());
-        assert!(user.metadata.is_empty());
-    }
-
-    #[test]
-    fn test_user_builder_with_groups() {
-        let user = UserBuilder::new("bob")
-            .with_group("admin")
-            .with_group("users")
-            .build();
-
-        assert_eq!(user.username, "bob");
-        assert_eq!(user.groups, vec!["admin", "users"]);
-    }
-
-    #[test]
-    fn test_user_builder_with_groups_vec() {
-        let user = UserBuilder::new("charlie")
-            .with_groups(vec!["developers", "testers"])
-            .build();
-
-        assert_eq!(user.groups, vec!["developers", "testers"]);
-    }
-
-    #[test]
-    fn test_user_builder_with_metadata() {
-        let user = UserBuilder::new("dave")
-            .with_metadata("email", "dave@example.com")
-            .with_metadata("dept", "engineering")
-            .build();
-
-        assert_eq!(
-            user.metadata.get("email"),
-            Some(&"dave@example.com".to_string())
-        );
-        assert_eq!(user.metadata.get("dept"), Some(&"engineering".to_string()));
-    }
 
     #[test]
     fn test_share_config_builder_defaults() {
@@ -398,26 +244,6 @@ mod tests {
     }
 
     #[test]
-    fn test_security_config_builder_defaults() {
-        let config = SecurityConfigBuilder::new().build();
-
-        assert!(config.auth_required);
-        assert!(matches!(config.auth_method, AuthMethod::Basic));
-        assert!(!config.cors_enabled);
-    }
-
-    #[test]
-    fn test_security_config_builder_custom() {
-        let config = SecurityConfigBuilder::new()
-            .auth_required(false)
-            .cors_enabled(true)
-            .build();
-
-        assert!(!config.auth_required);
-        assert!(config.cors_enabled);
-    }
-
-    #[test]
     fn test_network_config_builder_defaults() {
         let config = NetworkConfigBuilder::new().build();
 
@@ -438,24 +264,10 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_chaining() {
-        // Test that builders can be chained fluently
-        let user = UserBuilder::new("test")
-            .with_group("group1")
-            .with_group("group2")
-            .with_metadata("key", "value")
-            .build();
-
-        assert_eq!(user.groups.len(), 2);
-        assert_eq!(user.metadata.len(), 1);
-    }
-
-    #[test]
     fn test_realistic_scenario() {
         // Test a realistic scenario with multiple builders
-        let admin_user = UserBuilder::new("admin")
-            .with_groups(vec!["admins", "users"])
-            .build();
+        let admin_user = crate::auth::User::new("admin")
+            .with_groups(vec!["admins".to_string(), "users".to_string()]);
 
         let share = ShareConfigBuilder::new("/var/www")
             .browseable(true)

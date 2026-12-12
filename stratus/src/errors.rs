@@ -5,54 +5,64 @@
 
 use std::path::PathBuf;
 
+use kynos::ApiError;
 use thiserror::Error;
 
-/// Authentication-related errors
-#[derive(Debug, PartialEq, Error)]
-pub enum AuthError {
-    #[error("Invalid authorization header format")]
-    InvalidHeaderFormat,
-
-    #[error("Invalid Base64 encoding in credentials")]
-    InvalidBase64,
-
-    #[error("User database file not found: {0}")]
-    UserDbNotFound(PathBuf),
-
-    #[error("Failed to parse user database: {0}")]
-    UserDbParseError(String),
-
-    #[error("User database is empty")]
-    EmptyUserDatabase,
-}
-
-/// Share access and permission errors
-#[derive(Debug, Error)]
+/// What a share operation answers when it cannot do what was asked.
+///
+/// Each variant is an RFC 9457 problem whose status the API document declares.
+/// The detail is the `Display` text; it never names a path on the server.
+#[derive(Debug, Error, ApiError)]
 pub enum ShareError {
-    #[error("Share not found: {0}")]
+    /// No share is configured under the requested name.
+    #[error("no share named `{0}`")]
+    #[problem(status = 404, title = "Not found")]
     NotFound(String),
 
-    #[error("Share is disabled: {0}")]
-    Disabled(String),
+    /// The share exists, but the path names nothing in it.
+    #[error("no file or directory at that path")]
+    #[problem(status = 404, title = "Not found")]
+    PathNotFound,
 
-    #[error("Access denied to share: {0}")]
-    AccessDenied(String),
+    /// The caller may not do this. The detail says why.
+    #[error("{0}")]
+    #[problem(status = 403, title = "Forbidden")]
+    Forbidden(&'static str),
 
-    #[error("Path not found: {0}")]
-    PathNotFound(PathBuf),
+    /// The path cannot name what the operation acts on.
+    #[error("{0}")]
+    #[problem(status = 400, title = "Bad request")]
+    BadPath(&'static str),
 
-    #[error("Path traversal attempt detected: {path:?} escapes {base:?}")]
-    PathTraversal { path: PathBuf, base: PathBuf },
+    /// The path names an entry of the wrong kind: a directory where a file
+    /// was expected, or the reverse.
+    #[error("{0}")]
+    #[problem(status = 409, title = "Wrong kind of entry")]
+    WrongKind(&'static str),
 
-    #[allow(dead_code)]
-    #[error("Symlink access denied: {0:?}")]
-    SymlinkDenied(PathBuf),
+    /// The filesystem failed in a way the caller cannot correct.
+    #[error("the server could not complete the operation")]
+    #[problem(status = 500, title = "Internal error")]
+    Internal,
+}
 
-    #[error("Failed to read directory: {0}")]
-    DirectoryReadError(String),
+/// The upload is larger than the share accepts.
+#[derive(Debug, Error, ApiError)]
+#[error("the upload is larger than the share's limit of {limit} bytes")]
+#[problem(status = 413, title = "Upload too large")]
+pub struct TooLarge {
+    /// The share's limit, in bytes.
+    #[problem(extension)]
+    pub limit: u64,
+}
 
-    #[error("Failed to read file: {0}")]
-    FileReadError(String),
+/// What an upload answers when it cannot store the file: every share
+/// failure, and an upload over the share's own size limit.
+#[derive(Debug, ApiError)]
+#[problem(transparent, from)]
+pub enum UploadError {
+    Share(ShareError),
+    TooLarge(TooLarge),
 }
 
 /// Virtual filesystem errors
@@ -89,9 +99,6 @@ pub enum ConfigError {
     #[error("Share path is not a directory: {share} -> {path:?}")]
     SharePathNotDirectory { share: String, path: PathBuf },
 
-    #[error("Invalid HTTP/2 configuration: {0}")]
-    InvalidHttp2Config(String),
-
     #[error("Share '{share}' has unsupported option enabled: {reason}")]
     UnsupportedShareOption { share: String, reason: &'static str },
 }
@@ -101,45 +108,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_auth_error_display() {
-        let error = AuthError::InvalidHeaderFormat;
-        assert_eq!(error.to_string(), "Invalid authorization header format");
-
-        let error = AuthError::InvalidBase64;
-        assert_eq!(error.to_string(), "Invalid Base64 encoding in credentials");
-    }
-
-    #[test]
-    fn test_auth_error_with_path() {
-        let path = PathBuf::from("/etc/users.toml");
-        let error = AuthError::UserDbNotFound(path.clone());
-        assert!(error.to_string().contains("/etc/users.toml"));
-    }
-
-    #[test]
     fn test_share_error_display() {
         let error = ShareError::NotFound("public".to_string());
-        assert_eq!(error.to_string(), "Share not found: public");
+        assert_eq!(error.to_string(), "no share named `public`");
 
-        let error = ShareError::Disabled("admin".to_string());
-        assert_eq!(error.to_string(), "Share is disabled: admin");
+        let error = ShareError::Forbidden("the share is read-only");
+        assert_eq!(error.to_string(), "the share is read-only");
 
-        let error = ShareError::AccessDenied("private".to_string());
-        assert_eq!(error.to_string(), "Access denied to share: private");
-    }
-
-    #[test]
-    fn test_share_error_path_traversal() {
-        let path = PathBuf::from("/share/../etc/passwd");
-        let base = PathBuf::from("/share");
-        let error = ShareError::PathTraversal {
-            path: path.clone(),
-            base: base.clone(),
-        };
-
-        let msg = error.to_string();
-        assert!(msg.contains("escapes"));
-        assert!(msg.contains("/etc/passwd"));
+        let error = TooLarge { limit: 4 };
+        assert!(error.to_string().contains("4 bytes"));
     }
 
     #[test]
@@ -175,7 +152,6 @@ mod tests {
             share: "public".to_string(),
             path: PathBuf::from("/missing"),
         };
-
         let msg = error.to_string();
         assert!(msg.contains("public"));
         assert!(msg.contains("/missing"));
@@ -183,30 +159,10 @@ mod tests {
     }
 
     #[test]
-    fn test_all_auth_errors() {
-        // Ensure all variants can be constructed and displayed
-        let errors = vec![
-            AuthError::InvalidHeaderFormat,
-            AuthError::InvalidBase64,
-            AuthError::UserDbNotFound(PathBuf::from("/tmp/users.toml")),
-            AuthError::UserDbParseError("test".to_string()),
-            AuthError::EmptyUserDatabase,
-        ];
-
-        for error in errors {
-            // Each error should have a non-empty string representation
-            assert!(!error.to_string().is_empty());
-        }
-    }
-
-    #[test]
     fn test_error_is_send_sync() {
-        // Verify errors can be sent across threads
         fn is_send<T: Send>() {}
         fn is_sync<T: Sync>() {}
 
-        is_send::<AuthError>();
-        is_sync::<AuthError>();
         is_send::<ShareError>();
         is_sync::<ShareError>();
         is_send::<VfsError>();

@@ -1,21 +1,25 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::{Json, Router, routing::get};
-use axum_server::Handle;
 use eyre::{Result, eyre};
+use kynos::middleware::limits::body_size::BodySize;
+use kynos::openapi::Info;
+use kynos::prelude::*;
+use kynos::router::sealed::Sealed;
+use kynos::router::service::Service;
+use kynos::server::Running;
+use kynos::server::protocol::http2::{Http2Config, Http2FlowControl, Http2KeepAlive};
+use kynos::server::shutdown::Shutdown;
+use kynos::server::tcp::TcpKeepAlive;
 use listenfd::ListenFd;
-use std::path::PathBuf;
-use std::sync::Arc;
+use serde::Serialize;
 use tracing::{error, info, warn};
 
 mod auth;
-mod cert;
 mod config;
 mod errors;
 mod logging;
@@ -32,12 +36,124 @@ mod path_props;
 #[cfg(test)]
 mod test_utils;
 
+use auth::Identity;
 use config::ServerConfig;
-use shares::ShareState;
+use metrics::MetricsHandle;
+use shares::LocalShares;
 
-struct MetricsContext {
-    handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
-    use_separate_server: bool,
+/// The version of the API contract the emitted OpenAPI document states.
+///
+/// Bumped when the contract changes, independently of the crate's version, so
+/// a release does not by itself change the checked-in document.
+pub const API_VERSION: &str = "0.1.0";
+
+/// What handlers are given: everything a request may need, built once.
+#[derive(Clone, Provider)]
+pub struct App {
+    shares: LocalShares,
+    identity: Identity,
+    health: HealthProbe,
+    metrics: MetricsHandle,
+}
+
+impl App {
+    fn new(shares: &HashMap<String, config::ShareConfig>, metrics: MetricsHandle) -> Self {
+        let health = HealthProbe(Arc::new(
+            shares
+                .iter()
+                .filter(|(_, cfg)| cfg.enabled)
+                .map(|(name, cfg)| (name.clone(), cfg.path.clone()))
+                .collect(),
+        ));
+        Self {
+            shares: LocalShares::new(shares.clone(), vfs::backend::LocalFs::new()),
+            identity: Identity::Anonymous,
+            health,
+            metrics,
+        }
+    }
+}
+
+/// The paths of the enabled shares, which `/health` checks are reachable.
+#[derive(Clone)]
+pub struct HealthProbe(Arc<Vec<(String, PathBuf)>>);
+
+/// What `/health` reports.
+#[derive(Schema, Serialize)]
+pub struct HealthReport {
+    /// `ok` when every enabled share is reachable, `degraded` otherwise.
+    status: HealthStatus,
+    /// The enabled shares whose directory cannot be reached.
+    unavailable_shares: Vec<String>,
+}
+
+/// The server's overall health.
+#[derive(Schema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Ok,
+    Degraded,
+}
+
+/// What `/health` answers with.
+#[derive(Reply)]
+pub enum Health {
+    /// Every enabled share is reachable.
+    #[reply(status = 200, description = "every enabled share is reachable")]
+    Ok(HealthReport),
+    /// At least one enabled share is unreachable.
+    #[reply(status = 503, description = "an enabled share is unreachable")]
+    Degraded(HealthReport),
+}
+
+/// Reports whether the server can reach every enabled share.
+#[kynos::get("/health")]
+async fn health(Inject(probe): Inject<HealthProbe>) -> Health {
+    let mut unavailable = Vec::new();
+    for (name, path) in probe.0.as_ref() {
+        if tokio::fs::metadata(path).await.is_err() {
+            unavailable.push(name.clone());
+        }
+    }
+    if unavailable.is_empty() {
+        Health::Ok(HealthReport {
+            status: HealthStatus::Ok,
+            unavailable_shares: vec![],
+        })
+    } else {
+        Health::Degraded(HealthReport {
+            status: HealthStatus::Degraded,
+            unavailable_shares: unavailable,
+        })
+    }
+}
+
+/// Every operation the server answers, under the interceptor stack.
+///
+/// The API document is this router's description, so everything that shapes
+/// it is fixed here or in `middleware`; configuration only tunes values.
+pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Result<Sealed<App>> {
+    let stack = middleware::Stack::new(middleware)
+        .map_err(|e| eyre!("Failed to build the interceptors: {e}"))?;
+    let router = middleware::observe(Router::<App>::new(), middleware)
+        .info(Info::new("Stratus", API_VERSION))
+        .intercept(stack.server_header)
+        .intercept(stack.security_headers)
+        .intercept(stack.compression)
+        .intercept(stack.timeout)
+        .intercept(stack.rate_limit)
+        .mount(kynos::routes![
+            health,
+            metrics::render_metrics,
+            shares::list_share_root,
+            shares::list_share_directory,
+            shares::get_entry,
+            shares::put_entry
+                .intercept(shares::RequireCaller)
+                .intercept(BodySize::new(max_upload)),
+            shares::delete_entry,
+        ]);
+    Ok(router.seal())
 }
 
 #[tokio::main]
@@ -46,21 +162,18 @@ async fn main() -> Result<()> {
     // Load environment variables from .env file if present
     dotenvy::dotenv().ok();
 
-    // Load configuration first
     let config = ServerConfig::from_file("./config.toml")?;
 
     let ServerConfig {
         server: server_settings,
         tls: tls_config,
-        http2: http_config,
+        http2: http2_config,
         logging: logging_config,
-        metrics: metrics_config,
         network: network_config,
         security: security_config,
         shares,
     } = config;
 
-    // Initialize logging based on config
     logging::init_logger(&logging_config)?;
 
     info!("Configuration loaded successfully");
@@ -69,200 +182,206 @@ async fn main() -> Result<()> {
         server_settings.bind_address, server_settings.port
     );
     info!(
-        "TLS: min_version={:?}, ocsp_stapling={}",
-        tls_config.min_version, tls_config.ocsp_stapling
-    );
-    info!(
         "HTTP/2: max_concurrent_streams={}, keepalive={}s",
-        http_config.max_concurrent_streams, http_config.keepalive_interval
+        http2_config.max_concurrent_streams, http2_config.keepalive_interval
     );
     info!(
         "Network: max_connections={}, timeout={}s",
         network_config.max_connections, network_config.connection_timeout
     );
-    info!(
-        "Security: auth_required={}, compression={}",
-        security_config.auth_required, security_config.compression_enabled
-    );
     info!("Shares: {} configured", shares.len());
-    info!("Metrics: enabled={}", metrics_config.enabled);
 
-    // Initialize Prometheus metrics exporter
-    let metrics_handle = init_metrics_exporter(&metrics_config);
+    let metrics_handle = MetricsHandle(metrics::init_metrics_exporter()?);
 
-    // Determine working directory
     let workdir = server_settings
         .workdir
         .as_deref()
         .unwrap_or_else(|| Path::new("."));
-
-    // Create working directory if it doesn't exist
     std::fs::create_dir_all(workdir)
         .map_err(|e| eyre!("Failed to create working directory {:?}: {}", workdir, e))?;
-
     info!("Working directory: {:?}", workdir);
 
-    // Auto-generate self-signed certificate if configured and cert/key are missing
-    if let Err(e) = cert::maybe_generate_cert(&tls_config) {
-        return Err(eyre!("Failed to auto-generate TLS certificate: {}", e));
+    for (name, share_config) in &shares {
+        if share_config.enabled {
+            info!(
+                "Share '{}' enabled: {:?} (browseable={}, read_only={})",
+                name, share_config.path, share_config.browseable, share_config.read_only
+            );
+        } else {
+            info!("Share '{}' is disabled, skipping", name);
+        }
     }
 
-    // Configure TLS
-    let rustls_config = tls::configure_rustls(&tls_config)?;
-
-    // Start TLS cert hot-reloader
-    if let Err(e) = tls::start_cert_watcher(rustls_config.clone(), tls_config.clone()) {
-        warn!("Failed to start TLS cert watcher: {}", e);
-        warn!("TLS certificates will not be hot-reloaded on changes");
-    } else {
-        info!("TLS cert hot-reloading enabled");
-    }
-
-    // Determine metrics server placement (separate vs. main server)
-    let main_bind_addr = SocketAddr::from((server_settings.bind_address, server_settings.port));
-    let (metrics_bind_addr, use_separate_metrics_server) =
-        resolve_metrics_server(&metrics_config, main_bind_addr, &metrics_handle);
-
-    // Spawn a separate plain-HTTP metrics server if configured
-    if use_separate_metrics_server {
-        let metrics_addr = metrics_bind_addr.unwrap();
-        spawn_metrics_server(
-            metrics_addr,
-            main_bind_addr,
-            metrics_config.endpoint.clone(),
-            metrics_handle.as_ref().unwrap().clone(),
-        );
-    } else if metrics_config.enabled && metrics_handle.is_some() {
-        info!(
-            "Metrics will be served on main server at {}{}",
-            main_bind_addr, metrics_config.endpoint
-        );
-    }
-
-    // Build the application with configured middleware
-    let app = build_app(
-        &server_settings.server_name,
+    let middleware_config = middleware::MiddlewareConfig::from_app_config(
         &security_config,
         &network_config,
-        &metrics_config,
         &logging_config,
-        MetricsContext {
-            handle: metrics_handle,
-            use_separate_server: use_separate_metrics_server,
-        },
-        &shares,
-        workdir,
-    )?;
+        &server_settings.server_name,
+    );
+    let service = router(&middleware_config, network_config.max_request_size)?
+        .build(App::new(&shares, metrics_handle))
+        .map_err(|e| eyre!("Failed to build the service: {e}"))?;
 
-    let listener = acquire_listener(main_bind_addr, &network_config)?;
-    info!("Server listening on {}", listener.local_addr().unwrap());
+    let bind_addr = SocketAddr::from((server_settings.bind_address, server_settings.port));
+    let listener = acquire_listener(bind_addr, &network_config)?;
+    info!("Server listening on {}", listener.local_addr()?);
 
-    // Create shutdown signal handler
-    let handle = Handle::new();
-    spawn_shutdown_handler(handle.clone(), network_config.connection_timeout);
-
-    // Start the server. MtlsAcceptor wraps RustlsAcceptor and injects the
-    // peer certificate (if present) as a PeerCertificate request extension,
-    // which MtlsAuthProvider reads. When mTLS is not configured the extension
-    // is simply absent and basic auth continues to work normally.
-    let server = axum_server::Server::from_tcp(listener)
-        .acceptor(tls::MtlsAcceptor::new(rustls_config))
-        .handle(handle);
-
-    // Use into_make_service_with_connect_info so that ConnectInfo<SocketAddr> is
-    // available as a request extension (required by rate limiting and auth middleware)
-    let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-
-    info!("Server ready to accept connections");
-
-    server
-        .serve(make_service)
-        .await
-        .map_err(|e| eyre!("Server error: {}", e))?;
-
-    Ok(())
+    let transport = Transport::new(&http2_config, &network_config)?;
+    serve(
+        service,
+        listener,
+        &tls_config,
+        &transport,
+        Shutdown::signals(),
+    )
+    .await
 }
 
-/// Initialise the Prometheus metrics exporter if metrics are enabled.
-/// Returns `None` (with a warning) if initialisation fails.
-fn init_metrics_exporter(
-    config: &config::MetricsConfig,
-) -> Option<metrics_exporter_prometheus::PrometheusHandle> {
-    if !config.enabled {
-        return None;
+/// The transport settings every server generation is given.
+#[derive(Debug, Clone)]
+struct Transport {
+    http2: Http2Config,
+    max_connections: NonZeroUsize,
+    tcp_keepalive: Option<TcpKeepAlive>,
+    drain: Duration,
+}
+
+impl Transport {
+    fn new(http2: &config::Http2Config, network: &config::NetworkConfig) -> Result<Self> {
+        let keep_alive = (http2.keepalive_interval > 0).then(|| {
+            Http2KeepAlive::new(
+                Duration::from_secs(http2.keepalive_interval),
+                Duration::from_secs(http2.keepalive_timeout),
+            )
+        });
+        Ok(Self {
+            http2: Http2Config::default()
+                .max_concurrent_streams(http2.max_concurrent_streams)
+                .flow_control(Http2FlowControl::Fixed {
+                    initial_stream_window_size: http2.initial_stream_window_size,
+                    initial_connection_window_size: http2.initial_connection_window_size,
+                })
+                .keep_alive(keep_alive),
+            max_connections: NonZeroUsize::new(network.max_connections)
+                .ok_or_else(|| eyre!("network.max_connections must be at least 1"))?,
+            tcp_keepalive: network.tcp_keepalive.then(|| {
+                TcpKeepAlive::default().idle(Duration::from_secs(network.tcp_keepalive_interval))
+            }),
+            drain: Duration::from_secs(network.connection_timeout),
+        })
     }
-    match metrics::init_metrics_exporter() {
-        Ok(handle) => {
-            info!("Metrics collection enabled at {}", config.endpoint);
-            Some(handle)
+}
+
+/// Start one server generation on `listener` with the certificate in `tls`.
+async fn start(
+    service: &Service<App>,
+    listener: &std::net::TcpListener,
+    tls: kynos::server::tls::TlsConfig,
+    transport: &Transport,
+    shutdown: &Shutdown,
+) -> Result<Running<App>> {
+    let listener = listener
+        .try_clone()
+        .map_err(|e| eyre!("Failed to share the listening socket: {e}"))?;
+    let bound = kynos::server::Server::new(service.clone())
+        .listener(listener)
+        .tls(tls)
+        .http2(transport.http2)
+        .max_connections(transport.max_connections)
+        .tcp_keepalive(transport.tcp_keepalive)
+        .shutdown_timeout(transport.drain)
+        .graceful_shutdown(shutdown.clone())
+        .prepare()
+        .await
+        .map_err(|e| eyre!("Failed to start the server: {e}"))?;
+    Ok(bound.spawn())
+}
+
+/// Serve HTTP/2 over TLS on `listener` until `shutdown` begins.
+///
+/// When the certificate or key file changes, a new generation is started on
+/// the same socket with the new certificate and the previous one drains: new
+/// connections get the new certificate, and requests in flight finish. A
+/// certificate that fails to load or build keeps the running generation.
+///
+/// Each generation enforces `max_connections` on its own, so during a drain
+/// the open connections may exceed it: kynos offers no cap shared between
+/// servers, nor a certificate swapped under a running one.
+async fn serve(
+    service: Service<App>,
+    listener: std::net::TcpListener,
+    tls_config: &config::TlsConfig,
+    transport: &Transport,
+    shutdown: Shutdown,
+) -> Result<()> {
+    let mut draining = tokio::task::JoinSet::new();
+    let mut current = start(
+        &service,
+        &listener,
+        tls::load(tls_config)?,
+        transport,
+        &shutdown,
+    )
+    .await?;
+    info!("Server ready to accept HTTP/2 over TLS connections");
+
+    let mut reloads = match tls::watch(tls_config) {
+        Ok(rx) => {
+            info!("TLS cert hot-reloading enabled");
+            Some(rx)
         }
         Err(e) => {
-            warn!("Failed to initialize metrics exporter: {}", e);
+            warn!("Failed to start TLS cert watcher: {}", e);
+            warn!("TLS certificates will not be hot-reloaded on changes");
             None
         }
-    }
-}
-
-/// Determine whether metrics should be served on a separate server and, if so,
-/// what address that server should bind to.
-///
-/// Returns `(metrics_bind_addr, use_separate_server)`.
-fn resolve_metrics_server(
-    config: &config::MetricsConfig,
-    main_addr: SocketAddr,
-    handle: &Option<metrics_exporter_prometheus::PrometheusHandle>,
-) -> (Option<SocketAddr>, bool) {
-    let metrics_addr = if config.enabled {
-        let addr = config.bind_address.unwrap_or(main_addr.ip());
-        let port = config.port.unwrap_or(main_addr.port());
-        Some(SocketAddr::from((addr, port)))
-    } else {
-        None
     };
 
-    let use_separate = if let (Some(addr), Some(_)) = (metrics_addr, handle) {
-        // A separate server is only warranted when the operator has explicitly
-        // configured a different address or port AND the result differs from main.
-        let explicitly_configured = config.bind_address.is_some() || config.port.is_some();
-        explicitly_configured && addr != main_addr
-    } else {
-        false
-    };
-
-    (metrics_addr, use_separate)
-}
-
-/// Spawn a plain-HTTP server that serves only the Prometheus metrics endpoint.
-fn spawn_metrics_server(
-    metrics_addr: SocketAddr,
-    main_addr: SocketAddr,
-    endpoint: String,
-    handle: metrics_exporter_prometheus::PrometheusHandle,
-) {
-    info!(
-        "Starting separate metrics server on {} (main server: {})",
-        metrics_addr, main_addr
-    );
-
-    tokio::spawn(async move {
-        let metrics_router = Router::new()
-            .route(&endpoint, get(metrics::metrics_handler))
-            .with_state(handle);
-
-        let listener = match tokio::net::TcpListener::bind(metrics_addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                error!("Failed to bind metrics server to {}: {}", metrics_addr, e);
-                return;
+    loop {
+        tokio::select! {
+            begun = shutdown.begun() => {
+                begun.map_err(|e| eyre!("Failed to listen for shutdown signals: {e}"))?;
+                info!("Shutting down; draining for up to {:?}", transport.drain);
+                break;
             }
-        };
-
-        info!("Metrics server listening on {}", metrics_addr);
-
-        if let Err(e) = axum::serve(listener, metrics_router).await {
-            error!("Metrics server error: {}", e);
+            Some(()) = async {
+                match reloads.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let next = match tls::load(tls_config) {
+                    Ok(tls) => start(&service, &listener, tls, transport, &shutdown).await,
+                    Err(e) => Err(e),
+                };
+                match next {
+                    Ok(next) => {
+                        let previous = std::mem::replace(&mut current, next);
+                        draining.spawn(async move {
+                            if let Err(e) = previous.shutdown().await {
+                                warn!("Previous server generation stopped with an error: {e}");
+                            }
+                        });
+                        info!("TLS certificates reloaded successfully");
+                    }
+                    Err(e) => {
+                        error!("Failed to reload TLS certificates: {}", e);
+                        error!("Keeping existing TLS configuration");
+                    }
+                }
+            }
         }
-    });
+    }
+
+    let stopped = current
+        .shutdown()
+        .await
+        .map_err(|e| eyre!("Server error: {e}"));
+    // Generations replaced by a reload are draining under the same shutdown;
+    // returning before them would cut their connections off.
+    while draining.join_next().await.is_some() {}
+    info!("Server stopped: {:?}", stopped?);
+    Ok(())
 }
 
 /// Obtain a bound TCP listener, preferring a systemfd-passed socket (for
@@ -278,251 +397,492 @@ fn acquire_listener(
     {
         Some(listener) => {
             info!("Using systemfd listener");
-            listener
-                .set_nonblocking(true)
-                .map_err(|e| eyre!("Failed to set listener non-blocking: {}", e))?;
             Ok(listener)
         }
         None => network::configure_socket(bind_addr, network_config),
     }
 }
 
-/// Spawn a task that waits for SIGINT or SIGTERM and then initiates a graceful
-/// shutdown with the configured connection drain timeout.
-fn spawn_shutdown_handler(handle: Handle, connection_timeout: u64) {
-    tokio::spawn(async move {
-        let ctrl_c = async {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("Failed to install Ctrl+C handler");
-        };
-
-        #[cfg(unix)]
-        let terminate = async {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("Failed to install SIGTERM handler")
-                .recv()
-                .await;
-        };
-
-        #[cfg(not(unix))]
-        let terminate = std::future::pending::<()>();
-
-        tokio::select! {
-            _ = ctrl_c => { info!("Received Ctrl+C signal"); }
-            _ = terminate => { info!("Received SIGTERM signal"); }
-        }
-
-        info!(
-            "Starting graceful shutdown with timeout of {}s",
-            connection_timeout
-        );
-        handle.graceful_shutdown(Some(Duration::from_secs(connection_timeout)));
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_app(
-    server_name: &str,
-    security_config: &config::SecurityConfig,
-    network_config: &config::NetworkConfig,
-    metrics_config: &config::MetricsConfig,
-    logging_config: &config::LoggingConfig,
-    metrics_ctx: MetricsContext,
-    shares: &HashMap<String, config::ShareConfig>,
-    workdir: &Path,
-) -> Result<Router> {
-    // Initialize share state with LocalFs backend
-    let cache_dir = workdir.join("cache");
-    let vfs = vfs::backend::LocalFs::new();
-    let share_state = ShareState::new(shares.clone(), cache_dir, vfs);
-
-    // Create authentication provider
-    let auth_provider = auth::create_auth_provider(security_config)?;
-    info!(
-        "Authentication: enabled={}, method={:?}",
-        security_config.auth_required, security_config.auth_method
-    );
-
-    // Create auth brute-force rate limiter if auth lockout is configured
-    let auth_rate_limiter = {
-        use auth::rate_limit::{AuthRateLimitConfig, AuthRateLimiter};
-        use std::sync::Arc;
-        use std::time::Duration;
-        let limiter_config = AuthRateLimitConfig {
-            lockout_threshold: security_config.auth_lockout_threshold,
-            initial_lockout: Duration::from_secs(security_config.auth_lockout_duration),
-            backoff_multiplier: security_config.auth_lockout_multiplier,
-            max_lockout: Duration::from_secs(security_config.auth_lockout_max_duration),
-        };
-        Arc::new(AuthRateLimiter::new(limiter_config))
-    };
-
-    // Create share router with state (read + write routes)
-    let share_router = Router::new()
-        .route(
-            "/shares/{*path}",
-            get(shares::serve_share::<vfs::backend::LocalFs>)
-                .put(shares::upload_file::<vfs::backend::LocalFs>)
-                .delete(shares::delete_share_item::<vfs::backend::LocalFs>),
-        )
-        .with_state(share_state);
-
-    // Build health state: paths of enabled shares to probe
-    let health_share_paths: Arc<Vec<(String, PathBuf)>> = Arc::new(
-        shares
-            .iter()
-            .filter(|(_, cfg)| cfg.enabled)
-            .map(|(name, cfg)| (name.clone(), cfg.path.clone()))
-            .collect(),
-    );
-
-    // Create base router with health and index endpoints
-    let health_router = Router::new()
-        .route("/health", get(health_handler))
-        .with_state(health_share_paths);
-    let mut app = health_router;
-
-    // Add metrics endpoint if enabled and NOT using separate server
-    if metrics_config.enabled
-        && let Some(handle) = metrics_ctx.handle
-        && !metrics_ctx.use_separate_server
-    {
-        let metrics_router = Router::new()
-            .route(&metrics_config.endpoint, get(metrics::metrics_handler))
-            .with_state(handle);
-        app = app.merge(metrics_router);
-        info!("Metrics endpoint mounted at {}", metrics_config.endpoint);
-    }
-
-    // Merge share router
-    app = app.merge(share_router);
-
-    // Log enabled shares
-    if !shares.is_empty() {
-        info!("Share endpoints mounted at /shares/{{*path}}");
-
-        for (name, share_config) in shares {
-            if !share_config.enabled {
-                info!("Share '{}' is disabled, skipping", name);
-                continue;
-            }
-
-            info!(
-                "Share '{}' enabled: {:?} (browseable={}, read_only={})",
-                name, share_config.path, share_config.browseable, share_config.read_only
-            );
-        }
-    }
-
-    // Apply middleware stack using the middleware module
-    let middleware_config = middleware::MiddlewareConfig::from_app_config(
-        security_config,
-        network_config,
-        metrics_config,
-        logging_config,
-        server_name,
-    );
-
-    let auth_provider_opt = if security_config.auth_required {
-        Some(auth_provider)
-    } else {
-        None
-    };
-
-    app = middleware::apply_middleware(
-        app,
-        middleware_config,
-        auth_provider_opt,
-        Some(auth_rate_limiter),
-    );
-
-    Ok(app)
-}
-
-// TODO: Add unit tests to verify share endpoints expose compression headers
-
-#[derive(serde::Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    unavailable_shares: Vec<String>,
-}
-
-async fn health_handler(
-    State(share_paths): State<Arc<Vec<(String, PathBuf)>>>,
-) -> impl IntoResponse {
-    let mut unavailable = Vec::new();
-    for (name, path) in share_paths.as_ref() {
-        if tokio::fs::metadata(path).await.is_err() {
-            unavailable.push(name.clone());
-        }
-    }
-    if unavailable.is_empty() {
-        (
-            StatusCode::OK,
-            Json(HealthResponse {
-                status: "ok",
-                unavailable_shares: vec![],
-            }),
-        )
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(HealthResponse {
-                status: "degraded",
-                unavailable_shares: unavailable,
-            }),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
-    use http::StatusCode;
-    use tower::ServiceExt;
-    use tower_http::{
-        compression::CompressionLayer, cors::CorsLayer, decompression::RequestDecompressionLayer,
+    use std::sync::Arc;
+
+    use http_body_util::{BodyExt, Empty};
+    use kynos::http::StatusCode;
+    use kynos::test::TestClient;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::client::danger::{
+        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     };
+    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
 
     use super::*;
+    use crate::middleware::MiddlewareConfig;
+    use crate::test_utils::ShareConfigBuilder;
 
-    // Helper to create a test app
-    fn test_app(share_paths: Vec<(String, PathBuf)>) -> Router {
-        Router::new()
-            .route("/health", get(health_handler))
-            .with_state(Arc::new(share_paths))
-            .layer(RequestDecompressionLayer::new())
-            .layer(CompressionLayer::new())
-            .layer(CorsLayer::permissive())
+    /// The router the default configuration builds.
+    fn default_router() -> Sealed<App> {
+        router(
+            &MiddlewareConfig::default(),
+            config::NetworkConfig::default().max_request_size,
+        )
+        .unwrap()
+    }
+
+    fn app(shares: HashMap<String, config::ShareConfig>) -> App {
+        App::new(&shares, MetricsHandle::detached())
+    }
+
+    fn client(shares: HashMap<String, config::ShareConfig>) -> TestClient<App> {
+        TestClient::new(default_router().build(app(shares)).unwrap())
+    }
+
+    /// The document is the router's description, checked in at the
+    /// repository root. Regenerate it with `KYNOS_UPDATE_DOCUMENTS=1`.
+    #[test]
+    fn test_openapi_document_is_checked_in() {
+        let document = default_router().openapi().unwrap();
+        let json = document.to_canonical_json().unwrap();
+        assert!(
+            !json.contains("x-kynos-document-not-authoritative"),
+            "the document is stamped non-authoritative"
+        );
+        assert!(!json.contains("x-kynos-opaque"), "an operation is opaque");
+        kynos::test::document::assert_file_matches("../openapi.json", &document);
+    }
+
+    /// Configuration tunes values; it never changes the contract.
+    #[test]
+    fn test_document_does_not_depend_on_configuration() {
+        let tuned = MiddlewareConfig {
+            server_name: "Elsewhere".to_string(),
+            hsts_max_age: Duration::from_secs(60),
+            hsts_include_subdomains: false,
+            compression_min_size: 1,
+            rate_limiting_enabled: true,
+            rate_limit: 5,
+            rate_limit_burst: 0,
+            trust_proxy_headers: true,
+            request_timeout: Duration::from_secs(1),
+            metrics_enabled: false,
+            access_log_enabled: true,
+        };
+        let default = default_router().openapi().unwrap().to_canonical_json();
+        let tuned = router(&tuned, 1)
+            .unwrap()
+            .openapi()
+            .unwrap()
+            .to_canonical_json();
+        assert_eq!(default.unwrap(), tuned.unwrap());
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_no_shares() {
-        let request = http::Request::get("/health").body(Body::empty()).unwrap();
-        let response = test_app(vec![]).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+    async fn test_health_no_shares() {
+        let client = client(HashMap::new());
+        let report = client.get("/health").send().await;
+        report.assert_status(StatusCode::OK);
+        assert_eq!(report.json_at::<String>("/status"), "ok");
+        client.assert_conformance();
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_with_accessible_share() {
+    async fn test_health_with_accessible_share() {
         let dir = tempfile::tempdir().unwrap();
-        let share_paths = vec![("test".to_string(), dir.path().to_path_buf())];
-        let request = http::Request::get("/health").body(Body::empty()).unwrap();
-        let response = test_app(share_paths).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let mut shares = HashMap::new();
+        shares.insert(
+            "test".to_string(),
+            ShareConfigBuilder::new(dir.path()).build(),
+        );
+        let client = client(shares);
+        client
+            .get("/health")
+            .send()
+            .await
+            .assert_status(StatusCode::OK);
+        client.assert_conformance();
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_with_missing_share() {
-        let share_paths = vec![(
+    async fn test_health_with_missing_share() {
+        let mut shares = HashMap::new();
+        shares.insert(
             "missing".to_string(),
-            PathBuf::from("/nonexistent/path/that/does/not/exist"),
-        )];
-        let request = http::Request::get("/health").body(Body::empty()).unwrap();
-        let response = test_app(share_paths).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            ShareConfigBuilder::new("/nonexistent/path/that/does/not/exist").build(),
+        );
+        let client = client(shares);
+        let report = client.get("/health").send().await;
+        report.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(report.json_at::<String>("/status"), "degraded");
+        assert_eq!(
+            report.json_at::<Vec<String>>("/unavailable_shares"),
+            ["missing"]
+        );
+        client.assert_conformance();
+    }
+
+    #[tokio::test]
+    async fn test_metrics_endpoint() {
+        let client = client(HashMap::new());
+        client
+            .get("/metrics")
+            .send()
+            .await
+            .assert_status(StatusCode::OK)
+            .assert_content_type("text/plain");
+        client.assert_conformance();
+    }
+
+    #[tokio::test]
+    async fn test_interceptors_stamp_every_response() {
+        let client = client(HashMap::new());
+        client
+            .get("/health")
+            .send()
+            .await
+            .assert_header("server", "Stratus")
+            .assert_header("x-content-type-options", "nosniff")
+            .assert_header("x-frame-options", "DENY")
+            // RFC 6797 forbids HSTS over plain HTTP, which the test client
+            // speaks; the TLS test checks it is sent there.
+            .assert_no_header("strict-transport-security");
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_refuses_past_the_quota() {
+        let cfg = MiddlewareConfig {
+            rate_limiting_enabled: true,
+            rate_limit: 1,
+            rate_limit_burst: 0,
+            ..MiddlewareConfig::default()
+        };
+        let service = router(&cfg, 1024)
+            .unwrap()
+            .build(app(HashMap::new()))
+            .unwrap();
+        let client = TestClient::new(service);
+        client
+            .get("/health")
+            .send()
+            .await
+            .assert_status(StatusCode::OK);
+        client
+            .get("/health")
+            .send()
+            .await
+            .assert_status(StatusCode::TOO_MANY_REQUESTS);
+        client.assert_conformance();
+    }
+
+    // ---- HTTP/2 over TLS, end to end ----
+
+    /// Accepts whatever certificate the server presents: these tests check
+    /// the protocol, not the chain.
+    #[derive(Debug)]
+    struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// A TLS client offering `alpn`.
+    fn connector(alpn: &[&[u8]]) -> TlsConnector {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+            .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        TlsConnector::from(Arc::new(config))
+    }
+
+    /// Handshake with `addr`, returning the stream once it is established.
+    async fn handshake(
+        addr: SocketAddr,
+        alpn: &[&[u8]],
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        connector(alpn)
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+    }
+
+    /// The certificate the server at `addr` presents now.
+    async fn presented_certificate(addr: SocketAddr) -> Vec<u8> {
+        let stream = handshake(addr, &[b"h2"]).await.unwrap();
+        stream.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+    }
+
+    /// A server on a loopback port, its certificate files, and the trigger
+    /// that stops it.
+    struct Served {
+        addr: SocketAddr,
+        dir: tempfile::TempDir,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl Served {
+        async fn start() -> Self {
+            Self::start_with(HashMap::new()).await
+        }
+
+        async fn start_with(shares: HashMap<String, config::ShareConfig>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            write_certificate(dir.path());
+            let tls_config = config::TlsConfig {
+                cert_file: dir.path().join("cert.pem"),
+                key_file: dir.path().join("key.pem"),
+            };
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let transport = Transport::new(
+                &config::Http2Config::default(),
+                &config::NetworkConfig::default(),
+            )
+            .unwrap();
+            let service = default_router().build(app(shares)).unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let shutdown = Shutdown::on(async move {
+                let _ = stopped.await;
+            });
+            let task = tokio::spawn(async move {
+                serve(service, listener, &tls_config, &transport, shutdown).await
+            });
+            // The first generation is spawned before `serve` reaches its loop;
+            // a handshake succeeds once it accepts.
+            for _ in 0..100 {
+                if handshake(addr, &[b"h2"]).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Self {
+                addr,
+                dir,
+                stop: Some(stop),
+                task,
+            }
+        }
+
+        async fn stop(mut self) {
+            drop(self.stop.take());
+            self.task.await.unwrap().unwrap();
+        }
+
+        /// Write a new certificate and wait until new connections get it.
+        async fn reload_certificate(&self) {
+            let before = presented_certificate(self.addr).await;
+            write_certificate(self.dir.path());
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if presented_certificate(self.addr).await != before {
+                    return;
+                }
+            }
+            panic!("the new certificate was never presented");
+        }
+    }
+
+    /// An HTTP/2 request sender on a new connection to `addr`.
+    async fn h2_sender(
+        addr: SocketAddr,
+    ) -> hyper::client::conn::http2::SendRequest<Empty<bytes::Bytes>> {
+        let stream = handshake(addr, &[b"h2"]).await.unwrap();
+        let (sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        sender
+    }
+
+    fn write_certificate(dir: &Path) {
+        let (cert, key) = crate::tls::tests::self_signed();
+        std::fs::write(dir.join("cert.pem"), cert).unwrap();
+        std::fs::write(dir.join("key.pem"), key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_serves_http2_over_tls() {
+        let served = Served::start().await;
+
+        let stream = handshake(served.addr, &[b"h2", b"http/1.1"]).await.unwrap();
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        let request =
+            hyper::Request::get(format!("https://localhost:{}/health", served.addr.port()))
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.version(), hyper::Version::HTTP_2);
+        assert_eq!(
+            response.headers()["strict-transport-security"],
+            "max-age=63072000; includeSubDomains"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("\"ok\""));
+
+        served.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_refuses_http1_over_tls() {
+        let served = Served::start().await;
+        // A client that cannot speak HTTP/2 shares no protocol with the
+        // server, so the handshake fails.
+        assert!(handshake(served.addr, &[b"http/1.1"]).await.is_err());
+        served.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_refuses_plaintext() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let served = Served::start().await;
+        let mut tcp = tokio::net::TcpStream::connect(served.addr).await.unwrap();
+        tcp.write_all(b"GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut reply)).await;
+        assert!(
+            !String::from_utf8_lossy(&reply).contains("HTTP/1.1 200"),
+            "a plaintext request was answered"
+        );
+        served.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_reloads_the_certificate_when_its_files_change() {
+        let served = Served::start().await;
+        let before = presented_certificate(served.addr).await;
+
+        write_certificate(served.dir.path());
+
+        let mut after = before.clone();
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            after = presented_certificate(served.addr).await;
+            if after != before {
+                break;
+            }
+        }
+        assert_ne!(after, before, "the new certificate was never presented");
+        served.stop().await;
+    }
+
+    /// A download in flight on a generation a reload replaced finishes, even
+    /// once shutdown has begun, and the server stops only after it does.
+    #[tokio::test]
+    async fn test_request_in_flight_on_a_replaced_generation_completes() {
+        let share = tempfile::tempdir().unwrap();
+        // Far past the HTTP/2 flow-control windows, so the server cannot
+        // finish sending it until the client reads.
+        let content: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(share.path().join("big.bin"), &content).unwrap();
+        let mut served = Served::start_with(HashMap::from([(
+            "s".to_string(),
+            ShareConfigBuilder::new(share.path()).guest_ok(true).build(),
+        )]))
+        .await;
+
+        let mut sender = h2_sender(served.addr).await;
+        let request = hyper::Request::get(format!(
+            "https://localhost:{}/shares/s/entries/big.bin",
+            served.addr.port()
+        ))
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        served.reload_certificate().await;
+        drop(served.stop.take());
+        // The current generation has nothing in flight and stops at once;
+        // the server must still wait for the replaced one.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut served.task)
+                .await
+                .is_err(),
+            "the server stopped with a download in flight"
+        );
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(body == content, "the download was cut short or corrupted");
+        tokio::time::timeout(Duration::from_secs(30), served.task)
+            .await
+            .expect("the server did not stop once its connections drained")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_keeps_the_certificate_when_the_new_one_is_invalid() {
+        let served = Served::start().await;
+        let before = presented_certificate(served.addr).await;
+
+        std::fs::write(served.dir.path().join("cert.pem"), "not a certificate").unwrap();
+        // Longer than the watcher's debounce, so a reload has been attempted.
+        tokio::time::sleep(Duration::from_millis(
+            crate::watcher::WATCHER_DEBOUNCE_MS * 3,
+        ))
+        .await;
+
+        assert_eq!(presented_certificate(served.addr).await, before);
+        served.stop().await;
     }
 }
-// TODO: Add unit testing for all config implementations

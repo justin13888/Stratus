@@ -27,11 +27,11 @@ The sections below describe the current prototype.
 
 ### HTTP Server
 
-- High-performance HTTP/2 with TLS
-- HTTP Authentication (Basic, Mutual TLS)
-- Configurable compression, CORS, and security settings
-- Directory browsing with caching
-- Range request support for streaming and partial downloads
+- HTTP/2 over TLS only, built on [kynos](https://github.com/getkono/kynos); certificates reload when their files change
+- A JSON API described by an OpenAPI 3.1 document, checked in as [`openapi.json`](openapi.json)
+- JSON directory listings, uploads, and deletes
+- Range and conditional requests for streaming and partial downloads
+- Compression, security headers, request timeouts, and per-client rate limiting
 - Built-in Prometheus metrics for monitoring and observability
 
 ## Example Use Cases
@@ -45,12 +45,7 @@ Stratus is explicitly designed and tested for GNU/Linux distributions with POSIX
 
 ## Development
 
-This is a Rust workspace containing four crates:
-
-- `stratus` - The main HTTP server
-- `stratus-auth` - Shared authentication library (password hashing/verification)
-- `stratus-hashgen` - CLI tool for generating password hashes
-- `stratus-certgen` - CLI tool for generating a CA and client certificates for mutual TLS
+This is a Rust workspace containing one crate, `stratus`, the HTTP server.
 
 Prerequisites:
 
@@ -76,33 +71,30 @@ mise run clippy           # check for lint errors
 mise run test             # run tests
 ```
 
-### Generate Password Hashes
+### API Document
 
-To create password hashes for the users.toml file:
+`openapi.json` is the document the server's router describes. A test fails when it differs from the code; regenerate it after changing the API:
 
 ```bash
-cargo run -p stratus-hashgen
+KYNOS_UPDATE_DOCUMENTS=1 cargo test -p stratus test_openapi_document_is_checked_in
 ```
 
-See [stratus-hashgen/README.md](stratus-hashgen/README.md) for more details.
+The rewriting run fails on purpose; review the diff, commit it, and run the tests again.
 
 ### Start Development Server
 
 1. Install some dependencies: `cargo install cargo-watch systemfd`
 2. Generate self-signed TLS certificates: `openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=localhost" && chmod 644 key.pem cert.pem && mv *.pem stratus/`
 3. Copy the example config: `cp stratus/config.example.toml stratus/config.toml`.
-4. Set up authentication (optional): `cp stratus/users.example.toml stratus/users.toml` and use `cargo run -p stratus-hashgen` to generate password hashes, or disable auth in `stratus/config.toml`
-5. (Optional) Edit `stratus/config.toml` to customize your server settings
-6. Start development server: `cd stratus && systemfd --no-pid -s http::8443 -- cargo watch -x run`
+4. (Optional) Edit `stratus/config.toml` to customize your server settings
+5. Start development server: `cd stratus && systemfd --no-pid -s 8443 -- cargo watch -x run`
 
-Test with curl:
+Test with curl (the server speaks HTTP/2 over TLS only):
 
 ```bash
-# Without auth (if disabled)
-curl -k https://localhost:8443/shares/test/
-
-# With Basic Auth
-curl -k -u admin:admin123 https://localhost:8443/shares/test/ # User: admin, Password: admin123
+curl -k --http2 https://localhost:8443/health
+curl -k --http2 https://localhost:8443/shares/test/listing
+curl -k --http2 https://localhost:8443/shares/test/entries/docs%2Freadme.md  # `/` inside a path is sent as %2F
 ```
 
 
@@ -120,29 +112,11 @@ podman compose up
 
 ## Monitoring
 
-Stratus includes built-in Prometheus metrics support. Enable metrics in configuration file `config.toml` under the `[metrics]` section.
-
-Example:
-
-```toml
-[metrics]
-enabled = true
-endpoint = "/metrics"
-bind_address = "127.0.0.1"
-port = 9090
-```
+Stratus serves Prometheus metrics at `/metrics` on its HTTP/2 + TLS listener, and reports whether every enabled share is reachable at `/health`. Prometheus scrapes it with `scheme: https` (and `tls_config.insecure_skip_verify` for a self-signed certificate).
 
 ## Authentication
 
-Stratus supports HTTP Basic Authentication with argon2id password hashing, and mutual TLS. OpenID Connect is not implemented yet ([#5](https://github.com/justin13888/Stratus/issues/5)).
-
-Generate password hashes with the `stratus-hashgen` CLI tool:
-
-```bash
-cargo run -p stratus-hashgen
-```
-
-See [stratus/docs/authentication.md](stratus/docs/authentication.md) for details.
+There is no sign-in yet: every request is anonymous, so only shares with `guest_ok = true` are readable and nothing is writable. OpenID Connect is planned ([#5](https://github.com/justin13888/Stratus/issues/5)). See [stratus/docs/authorization.md](stratus/docs/authorization.md) for how share access lists are evaluated.
 
 ## Other Technologies for the Curious
 
