@@ -7,7 +7,7 @@ edition.workspace = true
 # HTTP/2 over TLS only: no `http1` feature, so no listener can speak HTTP/1.1
 # or plaintext HTTP/1. Pinned to a commit rather than a release, as the roadmap
 # (#15) decided for kynos and spargen.
-kynos = { git = "https://github.com/getkono/kynos", rev = "6419c57a30488a50455ac795d1d0f3b8bfc9fa7a", default-features = false, features = [
+kynos = { git = "https://github.com/getkono/kynos", rev = "c719ba51fc4a242ed96fddecdd83d69de8119811", default-features = false, features = [
     "openapi31",
     "macros",
     "server",
@@ -71,7 +71,7 @@ url = "2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-kynos = { git = "https://github.com/getkono/kynos", rev = "6419c57a30488a50455ac795d1d0f3b8bfc9fa7a", default-features = false, features = [
+kynos = { git = "https://github.com/getkono/kynos", rev = "c719ba51fc4a242ed96fddecdd83d69de8119811", default-features = false, features = [
     "test-util",
 ] }
 proptest = { version = "1", default-features = false, features = ["std"] }

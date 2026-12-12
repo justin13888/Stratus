@@ -3061,7 +3061,7 @@
                 }
               }
             },
-            "description": "Payload Too Large; the request body exceeds the configured limit",
+            "description": "the request body exceeds the configured limit",
             "headers": {
               "Server": {
                 "description": "The configured server name.",
