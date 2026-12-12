@@ -303,6 +303,10 @@ async fn start(
 /// the same socket with the new certificate and the previous one drains: new
 /// connections get the new certificate, and requests in flight finish. A
 /// certificate that fails to load or build keeps the running generation.
+///
+/// Each generation enforces `max_connections` on its own, so during a drain
+/// the open connections may exceed it: kynos offers no cap shared between
+/// servers, nor a certificate swapped under a running one.
 async fn serve(
     service: Service<App>,
     listener: std::net::TcpListener,

@@ -156,7 +156,12 @@ pub struct LoggingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
-    /// Maximum number of concurrent connections
+    /// Maximum number of concurrent connections.
+    ///
+    /// Enforced by each server generation on its own: while a generation
+    /// replaced by a certificate reload drains (for up to
+    /// `connection_timeout`), its connections and the new generation's
+    /// together may exceed this.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
 
