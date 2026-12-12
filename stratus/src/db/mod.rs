@@ -247,6 +247,7 @@ mod tests {
         "group_members",
         "grants",
         "sessions",
+        "retired_refresh_tokens",
         "fencing_counters",
         "leases",
         "trash",

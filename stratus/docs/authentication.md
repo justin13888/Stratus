@@ -96,7 +96,7 @@ POST /auth/refresh
 answers with a new access token and a new refresh token; the old ones stop working.
 
 - The refresh token works only with the device secret the session was started with. A refresh token copied off the device is useless alone.
-- Presenting a refresh token a refresh has already replaced, or the current one with the wrong device secret, **ends the session**: only a copy of the token can do either.
+- Presenting any refresh token a refresh has already replaced, however many refreshes ago, or the current one with the wrong device secret, **ends the session**: only a copy of the token can do either. The hashes of replaced refresh tokens are kept until their session ends.
 - A session lasts `session_lifetime` from sign-in however often it refreshes; access tokens never outlive it.
 - A `400` with the title "Session ended" means the client must sign in again.
 

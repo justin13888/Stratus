@@ -7,8 +7,10 @@
 //!
 //! The refresh token is bound to the device: it is redeemed only with the
 //! device secret the device chose at sign-in, of which the session keeps the
-//! hash. Each refresh replaces the refresh token, and presenting the one it
-//! replaced ends the session, since only a copy can still hold it.
+//! hash. Each refresh replaces the refresh token, and presenting any token a
+//! refresh replaced, however many rotations ago, ends the session, since only
+//! a copy can still hold it. The replaced tokens' hashes are kept until the
+//! session ends.
 
 use aws_lc_rs::digest;
 use base64::Engine as _;
@@ -223,7 +225,8 @@ pub fn redeem(
     }
     let presented = hash(refresh_token);
     let replayed = tx.execute(
-        "DELETE FROM sessions WHERE previous_refresh_hash = ?1",
+        "DELETE FROM sessions WHERE id =
+             (SELECT session_id FROM retired_refresh_tokens WHERE refresh_hash = ?1)",
         [presented.as_slice()],
     )?;
     if replayed > 0 {
@@ -303,7 +306,6 @@ pub fn rotate(
             "UPDATE sessions SET
                  access_hash = ?3,
                  access_expires_at = min(?4, expires_at),
-                 previous_refresh_hash = refresh_hash,
                  refresh_hash = ?5,
                  last_seen_at = ?6,
                  identity_checked_at = ?7,
@@ -323,6 +325,12 @@ pub fn rotate(
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?;
+    if updated.is_some() {
+        tx.execute(
+            "INSERT INTO retired_refresh_tokens (refresh_hash, session_id) VALUES (?1, ?2)",
+            params![session.refresh_hash.as_slice(), session.session_id],
+        )?;
+    }
     Ok(
         updated.map(|(access_expires_at, session_expires_at)| Issued {
             session_id: session.session_id,
@@ -544,6 +552,30 @@ mod tests {
         assert_eq!(fx.sessions(), 0);
         assert!(fx.refresh(&second.refresh_token, 300).is_none());
         assert_eq!(fx.authenticate(&second.access_token, 300), None);
+    }
+
+    /// Not only the token the last rotation replaced: any replaced token,
+    /// however many rotations old, ends the session.
+    #[test]
+    fn test_replaying_a_token_several_rotations_old_ends_the_session() {
+        let fx = Fixture::new();
+        let first = fx.create(0);
+        let second = fx.refresh(&first.refresh_token, 100).unwrap();
+        let third = fx.refresh(&second.refresh_token, 200).unwrap();
+        assert!(fx.refresh(&first.refresh_token, 300).is_none());
+        assert_eq!(fx.sessions(), 0);
+        assert!(fx.refresh(&third.refresh_token, 400).is_none());
+        assert_eq!(fx.authenticate(&third.access_token, 400), None);
+        let retired: i64 = fx
+            .store
+            .transaction(|tx| {
+                tx.query_row("SELECT count(*) FROM retired_refresh_tokens", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        // The session's retired tokens went with it.
+        assert_eq!(retired, 0);
     }
 
     #[test]
