@@ -204,6 +204,12 @@ impl Leases {
         }
     }
 
+    /// The time now, read only once `tx` holds the store: a call that waited
+    /// on the store's lock past a lease's end must see the lease as ended.
+    fn now(&self, _tx: &Transaction<'_>) -> u64 {
+        self.clock.now_millis()
+    }
+
     fn ttl_millis(&self) -> u64 {
         u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX)
     }
@@ -217,8 +223,8 @@ impl Leases {
         holder: i64,
         mode: Mode,
     ) -> Result<Result<Grant, Refusal>, DbError> {
-        let now = self.clock.now_millis();
         self.store.transaction(|tx| {
+            let now = self.now(tx);
             let Some(ancestors) = index::ancestors(tx, share, node)? else {
                 return Ok(Err(Refusal::StaleNode));
             };
@@ -325,9 +331,10 @@ impl Leases {
 
     /// The mode of `holder`'s live lease `id` in the share.
     pub fn mode(&self, share: &str, id: LeaseId, holder: i64) -> Result<Option<Mode>, DbError> {
-        let now = self.clock.now_millis();
-        self.store
-            .transaction(|tx| Ok(self.find(tx, share, id, holder, now)?.map(|row| row.mode)))
+        self.store.transaction(|tx| {
+            let now = self.now(tx);
+            Ok(self.find(tx, share, id, holder, now)?.map(|row| row.mode))
+        })
     }
 
     /// Extend `holder`'s live lease `id` to live the full time from now.
@@ -337,8 +344,8 @@ impl Leases {
         id: LeaseId,
         holder: i64,
     ) -> Result<Result<Grant, Refusal>, DbError> {
-        let now = self.clock.now_millis();
         self.store.transaction(|tx| {
+            let now = self.now(tx);
             let Some(lease) = self.find(tx, share, id, holder, now)? else {
                 return Ok(Err(Refusal::Gone));
             };
@@ -366,8 +373,8 @@ impl Leases {
         id: LeaseId,
         holder: i64,
     ) -> Result<Result<(), Refusal>, DbError> {
-        let now = self.clock.now_millis();
         self.store.transaction(|tx| {
+            let now = self.now(tx);
             if self.find(tx, share, id, holder, now)?.is_none() {
                 return Ok(Err(Refusal::Gone));
             }
@@ -391,9 +398,10 @@ impl Leases {
         holder: i64,
         token: u64,
     ) -> Result<Result<(), Refusal>, DbError> {
-        let now = self.clock.now_millis();
-        self.store
-            .transaction(|tx| self.check_write_in(tx, share, (node, id, holder, token), now))
+        self.store.transaction(|tx| {
+            let now = self.now(tx);
+            self.check_write_in(tx, share, (node, id, holder, token), now)
+        })
     }
 
     /// [`Leases::check_write`], inside the caller's transaction, so a write
@@ -586,6 +594,36 @@ mod tests {
         );
         let second = fx.grant(fx.f, 2, Mode::Exclusive);
         assert_eq!(second.fencing_token, Some(2));
+    }
+
+    #[test]
+    fn test_a_write_check_waiting_on_the_store_past_expiry_is_refused() {
+        let fx = Arc::new(Fixture::new());
+        let lease = fx.grant(fx.f, 1, Mode::Exclusive);
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let (unlock, wait_unlock) = std::sync::mpsc::channel::<()>();
+        let store = fx.store.clone();
+        let holder = std::thread::spawn(move || {
+            store
+                .transaction(|_| {
+                    locked.send(()).unwrap();
+                    wait_unlock.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        wait_locked.recv().unwrap();
+        let checker = {
+            let fx = fx.clone();
+            std::thread::spawn(move || fx.leases.check_write("s", fx.f, lease.id, 1, 1).unwrap())
+        };
+        // Let the check reach the store's lock; were the clock read before
+        // the lock, it would read the lease as live.
+        std::thread::sleep(Duration::from_millis(50));
+        fx.at(TTL.as_millis().try_into().unwrap());
+        unlock.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(checker.join().unwrap(), Err(Refusal::Gone));
     }
 
     #[test]
