@@ -10,12 +10,10 @@ Grants are kept in the database and managed through the API ([#6](https://github
 
 ## Until grants land
 
-Grants and sign-in are not implemented yet, so the check in `src/shares/authz.rs` is a placeholder:
+Grants are not implemented yet, so the check in `src/shares/authz.rs` is a placeholder:
 
-- An anonymous caller holds no permission on any share: every read and write is refused with 403.
+- A request without a valid access token never reaches it: every share operation's guard refuses it with 401 and a `Bearer` challenge, before the share is even looked up. Sign-in is described in [authentication.md](authentication.md).
 - A signed-in caller holds read and write on every share.
-
-There is no sign-in yet: OpenID Connect is [#5](https://github.com/justin13888/Stratus/issues/5). Every request is anonymous, so a running server refuses every share request. Only tests stand a signed-in user behind their requests.
 
 ## Permission levels
 

@@ -29,6 +29,7 @@ The sections below describe the current prototype.
 
 - HTTP/2 over TLS only, built on [kynos](https://github.com/getkono/kynos); certificates reload when their files change
 - A JSON API described by an OpenAPI 3.1 document, checked in as [`openapi.json`](openapi.json)
+- Sign-in through an OpenID Connect provider, with Stratus-issued sessions bound to each device
 - JSON directory listings, uploads, and deletes
 - Range and conditional requests for streaming and partial downloads
 - Compression, security headers, request timeouts, and per-client rate limiting
@@ -86,7 +87,7 @@ The rewriting run fails on purpose; review the diff, commit it, and run the test
 1. Install some dependencies: `cargo install cargo-watch systemfd`
 2. Generate self-signed TLS certificates: `openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=localhost" && chmod 644 key.pem cert.pem && mv *.pem stratus/`
 3. Copy the example config and create its share folder: `cp stratus/config.example.toml stratus/config.toml && mkdir -p stratus/test/files`.
-4. (Optional) Edit `stratus/config.toml` to customize your server settings. It declares volumes and shares; an unknown option stops startup.
+4. Edit `stratus/config.toml`: point `[oidc]` at your identity provider, or remove the section to run with no sign-in. It declares volumes and shares; an unknown option stops startup.
 5. Adopt the volume: `cd stratus && cargo run -- adopt --dry-run` reports what adoption would change, and `cargo run -- adopt` fixes every owner and mode (files 0640, directories 0750) and creates the volume's reserved `.stratus/` folder. Symlinks, hard links, special files and non-UTF-8 names are refused and must be resolved by hand. Once adopted, the server reconciles the volume at startup, and `cargo run -- reconcile` does it on demand: any drift is an error.
 6. Start development server: `cd stratus && systemfd --no-pid -s 8443 -- cargo watch -x run`
 
@@ -94,8 +95,9 @@ Test with curl (the server speaks HTTP/2 over TLS only):
 
 ```bash
 curl -k --http2 https://localhost:8443/health
-# Refused with 403 until sign-in exists: an anonymous caller holds no permission on any share.
+# Refused with 401 without an access token; sign in as stratus/docs/authentication.md describes.
 curl -k --http2 https://localhost:8443/shares/files/listing
+curl -k --http2 -H "Authorization: Bearer $ACCESS_TOKEN" https://localhost:8443/shares/files/listing
 ```
 
 
@@ -117,7 +119,9 @@ Stratus serves Prometheus metrics at `/metrics` on its HTTP/2 + TLS listener, an
 
 ## Authentication
 
-There is no sign-in yet: every request is anonymous, and an anonymous caller holds no permission on any share, so every share request is refused. OpenID Connect is planned ([#5](https://github.com/justin13888/Stratus/issues/5)), and grants live in the database rather than the configuration ([#6](https://github.com/justin13888/Stratus/issues/6)). See [stratus/docs/authorization.md](stratus/docs/authorization.md).
+OpenID Connect is the only sign-in. A device signs in through the system browser with the authorization code flow and PKCE; once the identity provider has said who the user is, Stratus issues its own short-lived access token and a refresh token bound to the device. Users are created on first sign-in, keyed by issuer and subject; administrators are the members of a configured provider group. Every share request needs an access token. See [stratus/docs/authentication.md](stratus/docs/authentication.md).
+
+Grants live in the database rather than the configuration ([#6](https://github.com/justin13888/Stratus/issues/6)); until they land, every signed-in user may read and write every share. See [stratus/docs/authorization.md](stratus/docs/authorization.md).
 
 ## Other Technologies for the Curious
 

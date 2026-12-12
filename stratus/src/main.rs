@@ -40,7 +40,7 @@ mod path_props;
 #[cfg(test)]
 mod test_utils;
 
-use auth::Identity;
+use auth::{AccessToken, AuthService};
 use config::ServerConfig;
 use metrics::MetricsHandle;
 use shares::LocalShares;
@@ -55,13 +55,19 @@ pub const API_VERSION: &str = "0.1.0";
 #[derive(Clone, Provider)]
 pub struct App {
     shares: LocalShares,
-    identity: Identity,
+    /// Sign-in and sessions; the authenticator of every signed-in operation.
+    #[provide(authenticates = AccessToken, provided)]
+    auth: AuthService,
     health: HealthProbe,
     metrics: MetricsHandle,
 }
 
 impl App {
-    fn new(shares: &HashMap<String, config::Share>, metrics: MetricsHandle) -> Self {
+    fn new(
+        shares: &HashMap<String, config::Share>,
+        metrics: MetricsHandle,
+        auth: AuthService,
+    ) -> Self {
         let health = HealthProbe(Arc::new(
             shares
                 .iter()
@@ -70,7 +76,7 @@ impl App {
         ));
         Self {
             shares: LocalShares::new(shares.clone(), vfs::backend::LocalFs::new()),
-            identity: Identity::Anonymous,
+            auth,
             health,
             metrics,
         }
@@ -148,14 +154,26 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
         .mount(kynos::routes![
             health,
             metrics::render_metrics,
+            auth::start_sign_in,
+            auth::complete_sign_in,
+            auth::refresh,
+            auth::sign_out,
+            auth::me,
+            auth::list_sessions,
+            auth::revoke_session,
             shares::list_share_root,
             shares::list_share_directory,
             shares::get_entry,
-            shares::put_entry
-                .intercept(shares::RequireCaller)
-                .intercept(BodySize::new(max_upload)),
             shares::delete_entry,
-        ]);
+        ])
+        // The guard first, then the limit: a caller without a token is
+        // refused from the head, before the limit buffers the body.
+        .group(
+            Group::new("/")
+                .guard_first()
+                .intercept(BodySize::new(max_upload))
+                .mount(kynos::routes![shares::put_entry]),
+        );
     Ok(router.seal())
 }
 
@@ -227,6 +245,8 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         logging: logging_config,
         network: network_config,
         security: security_config,
+        oidc: oidc_config,
+        sessions: sessions_config,
         volumes,
         shares: _,
     } = config;
@@ -262,13 +282,33 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         .map_err(|e| eyre!("Failed to create working directory {:?}: {}", workdir, e))?;
     info!("Working directory: {:?}", workdir);
 
-    let (_store, _snapshots) = db::start(workdir).map_err(|e| {
+    let (store, _snapshots) = db::start(workdir).map_err(|e| {
         eyre!(
             "Failed to open the state store {:?}: {}",
             workdir.join(db::FILE_NAME),
             e
         )
     })?;
+
+    let oidc = match &oidc_config {
+        Some(oidc_config) => {
+            info!(
+                "Sign-in: OpenID Connect through {} as client {:?}",
+                oidc_config.issuer, oidc_config.client_id
+            );
+            Some(auth::oidc::Oidc::new(oidc_config)?)
+        }
+        None => {
+            warn!("No [oidc] section: nobody can sign in, so every share request is refused");
+            None
+        }
+    };
+    let auth = AuthService::new(
+        store,
+        oidc,
+        &sessions_config,
+        oidc_config.and_then(|c| c.admin_group),
+    );
 
     for (name, share) in &shares {
         info!("Share '{}': {:?}", name, share.path);
@@ -283,7 +323,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         &server_settings.server_name,
     );
     let service = router(&middleware_config, network_config.max_request_size)?
-        .build(App::new(&shares, metrics_handle))
+        .build(App::new(&shares, metrics_handle, auth))
         .map_err(|e| eyre!("Failed to build the service: {e}"))?;
 
     let bind_addr = SocketAddr::from((server_settings.bind_address, server_settings.port));
@@ -517,7 +557,11 @@ mod tests {
     }
 
     fn app(shares: HashMap<String, config::Share>) -> App {
-        App::new(&shares, MetricsHandle::detached())
+        App::new(
+            &shares,
+            MetricsHandle::detached(),
+            auth::testing::service(None, None),
+        )
     }
 
     fn client(shares: HashMap<String, config::Share>) -> TestClient<App> {
@@ -744,6 +788,8 @@ mod tests {
     struct Served {
         addr: SocketAddr,
         dir: tempfile::TempDir,
+        /// An access token of a signed-in user.
+        token: String,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         task: tokio::task::JoinHandle<Result<()>>,
     }
@@ -753,7 +799,7 @@ mod tests {
             Self::start_with(HashMap::new()).await
         }
 
-        /// Serve `shares`, every request coming from a signed-in user.
+        /// Serve `shares`, with a user signed in.
         async fn start_with(shares: HashMap<String, config::Share>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             write_certificate(dir.path());
@@ -768,8 +814,8 @@ mod tests {
                 &config::NetworkConfig::default(),
             )
             .unwrap();
-            let mut app = app(shares);
-            app.identity = Identity::Fixed(auth::User::new("alice"));
+            let app = app(shares);
+            let token = app.auth.sign_in_as("alice", &[]);
             let service = default_router().build(app).unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let shutdown = Shutdown::on(async move {
@@ -789,6 +835,7 @@ mod tests {
             Self {
                 addr,
                 dir,
+                token,
                 stop: Some(stop),
                 task,
             }
@@ -928,6 +975,7 @@ mod tests {
             "https://localhost:{}/shares/s/entries/big.bin",
             served.addr.port()
         ))
+        .header("authorization", format!("Bearer {}", served.token))
         .body(Empty::<bytes::Bytes>::new())
         .unwrap();
         let response = sender.send_request(request).await.unwrap();

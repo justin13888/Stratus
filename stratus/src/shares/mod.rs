@@ -13,12 +13,11 @@ use std::path::{Path as FsPath, PathBuf};
 
 use kynos::extract::body::binary::Binary;
 use kynos::http::media::OctetStream;
-use kynos::middleware::{Continued, Interceptor, Next};
 use kynos::prelude::*;
 use kynos::response::range::served::{Conditions, Delivery};
 use tracing::{debug, info, warn};
 
-use crate::auth::Identity;
+use crate::auth::{AccessToken, User};
 use crate::config::Share;
 use crate::errors::{ShareError, VfsError};
 use crate::vfs::backend::LocalFs;
@@ -60,49 +59,14 @@ pub enum Uploaded {
     Replaced,
 }
 
-/// The refusal of a write from a caller who has not signed in.
-#[derive(Debug, thiserror::Error, ApiError)]
-#[error("writing to a share needs a signed-in caller")]
-#[problem(status = 403, title = "Sign-in required")]
-pub struct SignInRequired;
-
-/// Refuses an anonymous write before its body is read.
-///
-/// An anonymous caller holds no permission on any share, so the handler would
-/// refuse it anyway, but only after buffering up to
-/// `network.max_request_size` of body.
-pub struct RequireCaller;
-
-impl Interceptor<crate::App> for RequireCaller {
-    type Reads = ();
-    type Adds = ();
-    type Short = SignInRequired;
-
-    const READS_BODY: bool = false;
-
-    async fn intercept(
-        &self,
-        request: kynos::http::Request,
-        reads: (),
-        context: &crate::App,
-        next: Next<'_, crate::App>,
-    ) -> Result<Continued<()>, SignInRequired> {
-        let () = reads;
-        if context.identity.caller().is_none() {
-            return Err(SignInRequired);
-        }
-        Ok(next.run(request).await)
-    }
-}
-
 /// Lists the root directory of a share.
 #[kynos::get("/shares/{share}/listing")]
 pub async fn list_share_root(
+    Auth(caller): Auth<AccessToken>,
     Inject(state): Inject<LocalShares>,
-    Inject(identity): Inject<Identity>,
     Path(root): Path<ShareRoot>,
 ) -> Result<Json<Listing>, ShareError> {
-    let result = list(&state, &identity, &root.share, "").await;
+    let result = list(&state, &caller.user, &root.share, "").await;
     record_share_request(&state, &root.share, 0, result.is_ok());
     result.map(Json)
 }
@@ -110,11 +74,11 @@ pub async fn list_share_root(
 /// Lists a directory inside a share.
 #[kynos::get("/shares/{share}/listing/{path}")]
 pub async fn list_share_directory(
+    Auth(caller): Auth<AccessToken>,
     Inject(state): Inject<LocalShares>,
-    Inject(identity): Inject<Identity>,
     Path(entry): Path<SharedPath>,
 ) -> Result<Json<Listing>, ShareError> {
-    let result = list(&state, &identity, &entry.share, &entry.path).await;
+    let result = list(&state, &caller.user, &entry.share, &entry.path).await;
     record_share_request(&state, &entry.share, 0, result.is_ok());
     result.map(Json)
 }
@@ -127,12 +91,12 @@ pub async fn list_share_directory(
 // with no content at all, while the answer still names its `Content-Type`.
 #[kynos::get("/shares/{share}/entries/{path}")]
 pub async fn get_entry(
+    Auth(caller): Auth<AccessToken>,
     Inject(state): Inject<LocalShares>,
-    Inject(identity): Inject<Identity>,
     Path(entry): Path<SharedPath>,
     conditions: Conditions,
 ) -> Result<Delivery<AnyMedia>, ShareError> {
-    let result = read(&state, &identity, &entry.share, &entry.path, &conditions).await;
+    let result = read(&state, &caller.user, &entry.share, &entry.path, &conditions).await;
     let bytes_served = match &result {
         Ok((len, _)) => *len,
         Err(_) => 0,
@@ -146,13 +110,13 @@ pub async fn get_entry(
 /// Missing parent directories are created.
 #[kynos::put("/shares/{share}/entries/{path}")]
 pub async fn put_entry(
+    Auth(caller): Auth<AccessToken>,
     Inject(state): Inject<LocalShares>,
-    Inject(identity): Inject<Identity>,
     Path(entry): Path<SharedPath>,
     body: Binary<OctetStream>,
 ) -> Result<Uploaded, ShareError> {
     let body = body.into_inner();
-    let result = upload(&state, &identity, &entry.share, &entry.path, &body).await;
+    let result = upload(&state, &caller.user, &entry.share, &entry.path, &body).await;
     record_share_request(&state, &entry.share, body.len() as u64, result.is_ok());
     result
 }
@@ -160,11 +124,11 @@ pub async fn put_entry(
 /// Deletes a file, or a directory and everything in it, from a share.
 #[kynos::delete("/shares/{share}/entries/{path}")]
 pub async fn delete_entry(
+    Auth(caller): Auth<AccessToken>,
     Inject(state): Inject<LocalShares>,
-    Inject(identity): Inject<Identity>,
     Path(entry): Path<SharedPath>,
 ) -> Result<NoContent, ShareError> {
-    let result = delete(&state, &identity, &entry.share, &entry.path).await;
+    let result = delete(&state, &caller.user, &entry.share, &entry.path).await;
     record_share_request(&state, &entry.share, 0, result.is_ok());
     result.map(|()| NoContent)
 }
@@ -196,11 +160,10 @@ fn record_share_request<V: Vfs>(
 /// Look up a share and check the caller holds `permission` on it.
 fn authorized_share<'a, V: Vfs>(
     state: &'a ShareState<V>,
-    identity: &Identity,
+    user: &User,
     share_name: &str,
     permission: authz::Permission,
 ) -> Result<&'a Share, ShareError> {
-    let user = identity.caller();
     let share = state.shares.get(share_name).ok_or_else(|| {
         warn!("Share '{}' not found", share_name);
         ShareError::NotFound(share_name.to_string())
@@ -209,9 +172,7 @@ fn authorized_share<'a, V: Vfs>(
     if !authz::check_permission(user, permission) {
         warn!(
             "User {:?} denied {:?} access to share '{}'",
-            user.map(|u| &u.username),
-            permission,
-            share_name
+            user.username, permission, share_name
         );
         return Err(ShareError::Forbidden("access to the share is denied"));
     }
@@ -282,12 +243,12 @@ async fn resolve_existing<V: Vfs>(
 /// List the directory at `file_path` in the share.
 async fn list<V: Vfs>(
     state: &ShareState<V>,
-    identity: &Identity,
+    user: &User,
     share_name: &str,
     file_path: &str,
 ) -> Result<Listing, ShareError> {
     debug!("Listing share '{}' path '{}'", share_name, file_path);
-    let share = authorized_share(state, identity, share_name, authz::Permission::Read)?;
+    let share = authorized_share(state, user, share_name, authz::Permission::Read)?;
 
     let start = std::time::Instant::now();
     let resolved = resolve_existing(&state.vfs, share, file_path).await?;
@@ -304,13 +265,13 @@ async fn list<V: Vfs>(
 /// Read the file at `file_path` in the share, returning its length too.
 async fn read<V: Vfs>(
     state: &ShareState<V>,
-    identity: &Identity,
+    user: &User,
     share_name: &str,
     file_path: &str,
     conditions: &Conditions,
 ) -> Result<(u64, Delivery<AnyMedia>), ShareError> {
     debug!("Serving share '{}' path '{}'", share_name, file_path);
-    let share = authorized_share(state, identity, share_name, authz::Permission::Read)?;
+    let share = authorized_share(state, user, share_name, authz::Permission::Read)?;
 
     let start = std::time::Instant::now();
     let resolved = resolve_existing(&state.vfs, share, file_path).await?;
@@ -346,12 +307,12 @@ fn normalize_path(path: &FsPath) -> PathBuf {
 /// Write `body` to `file_path` in the share.
 async fn upload<V: Vfs>(
     state: &ShareState<V>,
-    identity: &Identity,
+    user: &User,
     share_name: &str,
     file_path: &str,
     body: &[u8],
 ) -> Result<Uploaded, ShareError> {
-    let share = authorized_share(state, identity, share_name, authz::Permission::Write)?;
+    let share = authorized_share(state, user, share_name, authz::Permission::Write)?;
 
     let canonical_share_path = canonical_root(&state.vfs, share).await?;
 
@@ -449,7 +410,7 @@ async fn upload<V: Vfs>(
 
     info!(
         "User {:?} uploaded {} bytes to share '{}' path {:?}",
-        identity.caller().map(|u| &u.username),
+        user.username,
         body.len(),
         share_name,
         target
@@ -465,11 +426,11 @@ async fn upload<V: Vfs>(
 /// Delete the file or directory at `file_path` in the share.
 async fn delete<V: Vfs>(
     state: &ShareState<V>,
-    identity: &Identity,
+    user: &User,
     share_name: &str,
     file_path: &str,
 ) -> Result<(), ShareError> {
-    let share = authorized_share(state, identity, share_name, authz::Permission::Write)?;
+    let share = authorized_share(state, user, share_name, authz::Permission::Write)?;
 
     // Only plain names may address what is deleted. A `.` or `..` segment can
     // name the share root itself, and a trailing `/` makes `metadata` follow a
@@ -542,9 +503,7 @@ async fn delete<V: Vfs>(
     })?;
     info!(
         "User {:?} deleted {:?} from share '{}'",
-        identity.caller().map(|u| &u.username),
-        requested_path,
-        share_name
+        user.username, requested_path, share_name
     );
     Ok(())
 }
@@ -557,24 +516,33 @@ mod tests {
     use kynos::test::{TestClient, TestResponse};
 
     use super::*;
-    use crate::auth::User;
     use crate::middleware::MiddlewareConfig;
     use crate::test_utils::share_at;
 
-    /// A client whose every request comes from `identity`.
-    fn client_as(shares: HashMap<String, Share>, identity: Identity) -> TestClient<crate::App> {
-        let mut app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached());
-        app.identity = identity;
-        let router = crate::router(&MiddlewareConfig::default(), 1024 * 1024).unwrap();
-        TestClient::new(router.build(app).unwrap())
+    /// A client of a server with a user `username` signed in, sending their
+    /// access token on every request, or no token where `username` is none.
+    fn client_as(
+        shares: HashMap<String, Share>,
+        username: Option<&str>,
+        max_upload: u64,
+    ) -> TestClient<crate::App> {
+        let auth = crate::auth::testing::service(None, None);
+        let token = username.map(|username| auth.sign_in_as(username, &[]));
+        let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
+        let router = crate::router(&MiddlewareConfig::default(), max_upload).unwrap();
+        let client = TestClient::new(router.build(app).unwrap());
+        match token {
+            Some(token) => client.with_default_header("authorization", &format!("Bearer {token}")),
+            None => client,
+        }
     }
 
     fn anonymous(shares: HashMap<String, Share>) -> TestClient<crate::App> {
-        client_as(shares, Identity::Anonymous)
+        client_as(shares, None, 1024 * 1024)
     }
 
     fn alice(shares: HashMap<String, Share>) -> TestClient<crate::App> {
-        client_as(shares, Identity::Fixed(User::new("alice")))
+        client_as(shares, Some("alice"), 1024 * 1024)
     }
 
     /// One share named `name` over `dir`.
@@ -595,11 +563,11 @@ mod tests {
             .collect()
     }
 
-    // ---- Anonymous callers ----
+    // ---- Unknown shares, and callers without a token ----
 
     #[tokio::test]
     async fn test_unknown_share_is_not_found() {
-        let client = anonymous(HashMap::new());
+        let client = alice(HashMap::new());
         client
             .get("/shares/noexist/entries/file.txt")
             .send()
@@ -636,7 +604,7 @@ mod tests {
         assert!(!rendered.contains("unknown"), "{rendered}");
     }
 
-    /// No share admits an anonymous caller: there is no guest access.
+    /// No share admits a caller without a token: there is no guest access.
     #[tokio::test]
     async fn test_anonymous_callers_cannot_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -646,12 +614,25 @@ mod tests {
             .get("/shares/private/listing")
             .send()
             .await
-            .assert_status(StatusCode::FORBIDDEN);
+            .assert_status(StatusCode::UNAUTHORIZED)
+            .assert_header("www-authenticate", "Bearer");
         client
             .get("/shares/private/entries/secret.txt")
             .send()
             .await
-            .assert_status(StatusCode::FORBIDDEN);
+            .assert_status(StatusCode::UNAUTHORIZED);
+        // An unknown share is not revealed either.
+        client
+            .get("/shares/noexist/listing")
+            .send()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        client
+            .get("/shares/private/listing")
+            .bearer("stratus_at_not-a-token")
+            .send()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
         client.assert_conformance();
     }
 
@@ -665,12 +646,12 @@ mod tests {
             .body("application/octet-stream", "data")
             .send()
             .await
-            .assert_status(StatusCode::FORBIDDEN);
+            .assert_status(StatusCode::UNAUTHORIZED);
         client
             .delete("/shares/pub/entries/keep.txt")
             .send()
             .await
-            .assert_status(StatusCode::FORBIDDEN);
+            .assert_status(StatusCode::UNAUTHORIZED);
         assert!(!dir.path().join("new.txt").exists());
         assert!(dir.path().join("keep.txt").exists());
         client.assert_conformance();
@@ -691,11 +672,7 @@ mod tests {
         )
         .await
         .expect("the server waited for the body");
-        response.assert_status(StatusCode::FORBIDDEN);
-        assert_eq!(
-            response.problem().title.as_deref(),
-            Some("Sign-in required")
-        );
+        response.assert_status(StatusCode::UNAUTHORIZED);
     }
 
     // ---- Reads ----
@@ -938,13 +915,7 @@ mod tests {
     #[tokio::test]
     async fn test_upload_over_the_server_cap_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = crate::App::new(
-            &one_share("rw", dir.path()),
-            crate::metrics::MetricsHandle::detached(),
-        );
-        app.identity = Identity::Fixed(User::new("alice"));
-        let router = crate::router(&MiddlewareConfig::default(), 4).unwrap();
-        let client = TestClient::new(router.build(app).unwrap());
+        let client = client_as(one_share("rw", dir.path()), Some("alice"), 4);
         client
             .put("/shares/rw/entries/file.txt")
             .body("application/octet-stream", "hello")

@@ -19,18 +19,36 @@ kynos = { git = "https://github.com/getkono/kynos", rev = "6419c57a30488a50455ac
 ] }
 
 async-stream = "0.3"
+# SHA-256 and the system random source, from the crypto library rustls
+# already links.
+aws-lc-rs = "1"
+base64 = "0.22"
 bytes = "1"
 color-eyre = "0.6.5"
 dashmap = "6"
 dotenvy = "0.15.7"
 eyre.workspace = true
 futures = "0.3"
+# Verifies the identity provider's ID tokens. Asymmetric algorithms only;
+# the backend is the one rustls uses.
+jsonwebtoken = { version = "12", default-features = false, features = [
+    "aws_lc_rs",
+] }
 listenfd = "1.0.2"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.17.2", default-features = false }
 mime_guess = "2.0"
 notify = "8.2.0"
+# Talks to the identity provider: discovery, keys, and the token endpoint.
+# The platform verifier trusts the system's CA store.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "http2",
+    "json",
+    "form",
+] }
 serde.workspace = true
+serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
 thiserror.workspace = true
 tokio = { version = "1.48.0", features = ["full"] }
@@ -47,6 +65,7 @@ tracing-subscriber = { version = "0.3.20", features = [
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 unicode-normalization = "0.1.26"
+url = "2"
 
 [dev-dependencies]
 http-body-util = "0.1"
