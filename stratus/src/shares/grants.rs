@@ -155,19 +155,10 @@ pub async fn set_grant(
     let target = TargetName::parse(&request.target)?;
     let actor = actor(&caller.user);
     let now = auth.now();
-    let (grant, before) = state
-        .store
-        .transaction(|tx| {
-            authz::within(authz::set(
-                tx,
-                &actor,
-                &root.share,
-                &target,
-                request.access,
-                now,
-            ))
-        })
-        .map_err(store_error)??;
+    let (grant, before) = authz::change_grants(&state.store, |tx, audit| {
+        authz::set(tx, audit, &actor, &root.share, &target, request.access, now)
+    })
+    .map_err(store_error)??;
     Ok(match before {
         None => GrantSet::Created(grant.into()),
         Some(_) => GrantSet::Replaced(grant.into()),
@@ -188,10 +179,10 @@ pub async fn revoke_grant(
     authorized_share(&state, &caller.user, &path.share, Access::Manage)?;
     let actor = actor(&caller.user);
     let now = auth.now();
-    state
-        .store
-        .transaction(|tx| authz::within(authz::revoke(tx, &actor, &path.share, path.id, now)))
-        .map_err(store_error)??;
+    authz::change_grants(&state.store, |tx, audit| {
+        authz::revoke(tx, audit, &actor, &path.share, path.id, now)
+    })
+    .map_err(store_error)??;
     Ok(NoContent)
 }
 
@@ -273,11 +264,10 @@ pub fn run_cli(
                 return Err(eyre!("no share named `{share}` is configured"));
             }
             let target = TargetName::parse(target).map_err(refused)?;
-            let (grant, before) = store
-                .transaction(|tx| {
-                    authz::within(authz::set(tx, &actor, share, &target, *access, now))
-                })?
-                .map_err(refused)?;
+            let (grant, before) = authz::change_grants(&store, |tx, audit| {
+                authz::set(tx, audit, &actor, share, &target, *access, now)
+            })?
+            .map_err(refused)?;
             match before {
                 None => println!("granted {} {} on '{}'", grant.target, access, share),
                 Some(before) => println!(
@@ -288,11 +278,10 @@ pub fn run_cli(
         }
         GrantsCommand::Revoke { share, target } => {
             let target = TargetName::parse(target).map_err(refused)?;
-            let grant = store
-                .transaction(|tx| {
-                    authz::within(authz::revoke_target(tx, &actor, share, &target, now))
-                })?
-                .map_err(refused)?;
+            let grant = authz::change_grants(&store, |tx, audit| {
+                authz::revoke_target(tx, audit, &actor, share, &target, now)
+            })?
+            .map_err(refused)?;
             println!("revoked {} {} on '{}'", grant.target, grant.access, share);
         }
         GrantsCommand::Log { share } => {
@@ -349,19 +338,19 @@ mod tests {
 
     fn cli_grant(auth: &AuthService, target: &str, access: Access) {
         let target = TargetName::parse(target).unwrap();
-        auth.store()
-            .transaction(|tx| {
-                authz::within(authz::set(
-                    tx,
-                    &Actor::Cli { uid: 0 },
-                    "docs",
-                    &target,
-                    access,
-                    0,
-                ))
-            })
-            .unwrap()
-            .unwrap();
+        authz::change_grants(auth.store(), |tx, audit| {
+            authz::set(
+                tx,
+                audit,
+                &Actor::Cli { uid: 0 },
+                "docs",
+                &target,
+                access,
+                0,
+            )
+        })
+        .unwrap()
+        .unwrap();
     }
 
     /// Only an administrator or a manager of the share sees its grants: a

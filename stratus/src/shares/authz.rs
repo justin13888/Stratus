@@ -12,7 +12,7 @@
 //! because the share operations' guard refuses them with 401.
 //!
 //! Every change to a grant is written to `grant_changes` in the same
-//! transaction as the change, and logged.
+//! transaction as the change, and logged once that transaction commits.
 
 use std::fmt;
 
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::auth::User;
+use crate::db::{DbError, Store};
 
 /// A level of access to a share, lowest first.
 #[derive(
@@ -190,14 +191,53 @@ pub enum GrantError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// `result` as a value [`Store::transaction`](crate::db::Store::transaction)
-/// commits only when no SQLite error occurred: a refusal is returned inside
-/// the transaction's `Ok`, while a SQLite error rolls it back.
-pub fn within<T>(result: Result<T, GrantError>) -> rusqlite::Result<Result<T, GrantError>> {
+/// `result` as a value [`Store::transaction`] commits only when no SQLite
+/// error occurred: a refusal is returned inside the transaction's `Ok`, while
+/// a SQLite error rolls it back.
+fn within<T>(result: Result<T, GrantError>) -> rusqlite::Result<Result<T, GrantError>> {
     match result {
         Err(GrantError::Sqlite(e)) => Err(e),
         other => Ok(other),
     }
+}
+
+/// The grant changes a transaction has made so far, held back from the log
+/// until it commits.
+///
+/// Only [`change_grants`] makes one, so every change to a grant goes through
+/// a transaction that logs it only once it is durable.
+#[derive(Debug)]
+pub struct Audit {
+    changes: Vec<Change>,
+}
+
+/// Run `f` in one transaction on `store`, then log each grant change it
+/// made, but only once the transaction has committed: a transaction that
+/// rolls back, or whose commit fails, logs nothing.
+///
+/// A refusal `f` returns is handed back inside the `Ok`, and what `f` did
+/// before refusing is committed, as with [`Store::transaction`]; a SQLite
+/// error rolls everything back.
+pub fn change_grants<T>(
+    store: &Store,
+    f: impl FnOnce(&Transaction<'_>, &mut Audit) -> Result<T, GrantError>,
+) -> Result<Result<T, GrantError>, DbError> {
+    let mut audit = Audit {
+        changes: Vec::new(),
+    };
+    let result = store.transaction(|tx| within(f(tx, &mut audit)))?;
+    for change in &audit.changes {
+        info!(
+            target: "stratus::audit",
+            actor = %change.actor,
+            share = %change.share,
+            grantee = %change.target,
+            before = change.before.map_or("none", Access::as_str),
+            after = change.after.map_or("none", Access::as_str),
+            "Grant changed"
+        );
+    }
+    Ok(result)
 }
 
 /// The level `user` holds on `share`, or none where nothing grants them
@@ -348,35 +388,38 @@ fn target_kind(target: &TargetName) -> &'static str {
     }
 }
 
+/// Write a change to `grant_changes`, and hold it in `audit` to be logged
+/// once the transaction commits.
 fn record_change(
     tx: &Transaction<'_>,
+    audit: &mut Audit,
     actor: &Actor,
     grant: &Grant,
     before: Option<Access>,
     after: Option<Access>,
     now: i64,
 ) -> rusqlite::Result<()> {
+    let change = Change {
+        changed_at: now,
+        actor: actor.to_string(),
+        share: grant.share.clone(),
+        target: grant.target.to_string(),
+        before,
+        after,
+    };
     tx.execute(
         "INSERT INTO grant_changes (changed_at, actor, share, target, before, after)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
-            now,
-            actor.to_string(),
-            grant.share,
-            grant.target.to_string(),
-            before.map(Access::as_str),
-            after.map(Access::as_str),
+            change.changed_at,
+            change.actor,
+            change.share,
+            change.target,
+            change.before.map(Access::as_str),
+            change.after.map(Access::as_str),
         ],
     )?;
-    info!(
-        target: "stratus::audit",
-        actor = %actor,
-        share = %grant.share,
-        grantee = %grant.target,
-        before = before.map_or("none", Access::as_str),
-        after = after.map_or("none", Access::as_str),
-        "Grant changed"
-    );
+    audit.changes.push(change);
     Ok(())
 }
 
@@ -384,6 +427,7 @@ fn record_change(
 /// there. Returns the grant and the access it replaced.
 pub fn set(
     tx: &Transaction<'_>,
+    audit: &mut Audit,
     actor: &Actor,
     share: &str,
     target: &TargetName,
@@ -424,7 +468,7 @@ pub fn set(
     let grant = grant_by_id(tx, share, id)?.ok_or(GrantError::NoSuchGrant)?;
     // Setting a grant to the level it already gives changes nothing.
     if before != Some(access) {
-        record_change(tx, actor, &grant, before, Some(access), now)?;
+        record_change(tx, audit, actor, &grant, before, Some(access), now)?;
     }
     Ok((grant, before))
 }
@@ -432,6 +476,7 @@ pub fn set(
 /// Remove the grant `id` from `share`, returning it.
 pub fn revoke(
     tx: &Transaction<'_>,
+    audit: &mut Audit,
     actor: &Actor,
     share: &str,
     id: i64,
@@ -439,13 +484,14 @@ pub fn revoke(
 ) -> Result<Grant, GrantError> {
     let grant = grant_by_id(tx, share, id)?.ok_or(GrantError::NoSuchGrant)?;
     tx.execute("DELETE FROM grants WHERE id = ?1", [id])?;
-    record_change(tx, actor, &grant, Some(grant.access), None, now)?;
+    record_change(tx, audit, actor, &grant, Some(grant.access), None, now)?;
     Ok(grant)
 }
 
 /// Remove the grant on `share` to `target`, returning it.
 pub fn revoke_target(
     tx: &Transaction<'_>,
+    audit: &mut Audit,
     actor: &Actor,
     share: &str,
     target: &TargetName,
@@ -454,6 +500,7 @@ pub fn revoke_target(
     let existing = find(tx, share, target, false, now)?.existing;
     revoke(
         tx,
+        audit,
         actor,
         share,
         existing.ok_or(GrantError::NoSuchGrant)?,
@@ -522,11 +569,12 @@ mod tests {
 
     fn grant(store: &Store, share: &str, target: &str, access: Access) -> Grant {
         let target = TargetName::parse(target).unwrap();
-        store
-            .transaction(|tx| Ok(set(tx, &CLI, share, &target, access, 10)))
-            .unwrap()
-            .unwrap()
-            .0
+        change_grants(store, |tx, audit| {
+            set(tx, audit, &CLI, share, &target, access, 10)
+        })
+        .unwrap()
+        .unwrap()
+        .0
     }
 
     fn access_of(store: &Store, user: &User, share: &str) -> Option<Access> {
@@ -616,23 +664,24 @@ mod tests {
         );
         assert_eq!(store.transaction(|tx| list(tx, "docs")).unwrap(), [second]);
 
-        let revoked = store
-            .transaction(|tx| {
-                Ok(revoke_target(
-                    tx,
-                    &CLI,
-                    "docs",
-                    &TargetName::User("alice".to_string()),
-                    20,
-                ))
-            })
-            .unwrap()
-            .unwrap();
+        let revoked = change_grants(&store, |tx, audit| {
+            revoke_target(
+                tx,
+                audit,
+                &CLI,
+                "docs",
+                &TargetName::User("alice".to_string()),
+                20,
+            )
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(revoked.access, Access::Write);
         assert_eq!(access_of(&store, &alice, "docs"), None);
-        let again = store
-            .transaction(|tx| Ok(revoke(tx, &CLI, "docs", revoked.id, 30)))
-            .unwrap();
+        let again = change_grants(&store, |tx, audit| {
+            revoke(tx, audit, &CLI, "docs", revoked.id, 30)
+        })
+        .unwrap();
         assert!(matches!(again, Err(GrantError::NoSuchGrant)));
     }
 
@@ -682,9 +731,10 @@ mod tests {
     fn test_unknown_and_ambiguous_users_are_refused() {
         let (_dir, store) = store();
         let target = TargetName::User("ghost".to_string());
-        let result = store
-            .transaction(|tx| Ok(set(tx, &CLI, "docs", &target, Access::Read, 0)))
-            .unwrap();
+        let result = change_grants(&store, |tx, audit| {
+            set(tx, audit, &CLI, "docs", &target, Access::Read, 0)
+        })
+        .unwrap();
         assert!(matches!(result, Err(GrantError::UnknownUser(_))));
 
         sign_in(&store, "alice", &[]);
@@ -703,9 +753,10 @@ mod tests {
             })
             .unwrap();
         let target = TargetName::User("alice".to_string());
-        let result = store
-            .transaction(|tx| Ok(set(tx, &CLI, "docs", &target, Access::Read, 0)))
-            .unwrap();
+        let result = change_grants(&store, |tx, audit| {
+            set(tx, audit, &CLI, "docs", &target, Access::Read, 0)
+        })
+        .unwrap();
         assert!(matches!(result, Err(GrantError::UnknownUser(_))));
     }
 
@@ -720,16 +771,24 @@ mod tests {
             username: "alice".to_string(),
         };
         let staff = TargetName::Group("staff".to_string());
-        store
-            .transaction(|tx| {
-                set(tx, &by_alice, "docs", &staff, Access::Read, 1).unwrap();
-                set(tx, &by_alice, "docs", &staff, Access::Read, 2).unwrap();
-                set(tx, &CLI, "docs", &staff, Access::Write, 3).unwrap();
-                set(tx, &CLI, "other", &TargetName::Everyone, Access::Read, 4).unwrap();
-                revoke_target(tx, &CLI, "docs", &staff, 5).unwrap();
-                Ok(())
-            })
-            .unwrap();
+        change_grants(&store, |tx, audit| {
+            set(tx, audit, &by_alice, "docs", &staff, Access::Read, 1)?;
+            set(tx, audit, &by_alice, "docs", &staff, Access::Read, 2)?;
+            set(tx, audit, &CLI, "docs", &staff, Access::Write, 3)?;
+            set(
+                tx,
+                audit,
+                &CLI,
+                "other",
+                &TargetName::Everyone,
+                Access::Read,
+                4,
+            )?;
+            revoke_target(tx, audit, &CLI, "docs", &staff, 5)?;
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
         let docs = store.transaction(|tx| changes(tx, Some("docs"))).unwrap();
         let summary: Vec<_> = docs
             .iter()
@@ -759,5 +818,76 @@ mod tests {
             ]
         );
         assert_eq!(store.transaction(|tx| changes(tx, None)).unwrap().len(), 4);
+    }
+
+    /// Counts the `stratus::audit` events logged while it is installed.
+    #[derive(Clone, Default)]
+    struct AuditEvents(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AuditEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "stratus::audit" {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl AuditEvents {
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A change is logged only once its transaction commits: one rolled
+    /// back after the change leaves neither a record nor a log line.
+    #[test]
+    fn test_changes_are_logged_only_once_committed() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (_dir, store) = store();
+        let events = AuditEvents::default();
+        let subscriber = tracing_subscriber::registry().with(events.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let rolled_back = change_grants(&store, |tx, audit| {
+                set(
+                    tx,
+                    audit,
+                    &CLI,
+                    "docs",
+                    &TargetName::Everyone,
+                    Access::Read,
+                    1,
+                )?;
+                Err::<(), _>(GrantError::Sqlite(rusqlite::Error::InvalidQuery))
+            });
+            assert!(matches!(rolled_back, Err(DbError::Sqlite(_))));
+            assert_eq!(events.count(), 0);
+            assert!(
+                store
+                    .transaction(|tx| changes(tx, None))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(store.transaction(|tx| list(tx, "docs")).unwrap().is_empty());
+
+            change_grants(&store, |tx, audit| {
+                set(
+                    tx,
+                    audit,
+                    &CLI,
+                    "docs",
+                    &TargetName::Everyone,
+                    Access::Read,
+                    2,
+                )
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(events.count(), 1);
+        });
     }
 }

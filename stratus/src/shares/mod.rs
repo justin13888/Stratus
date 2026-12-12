@@ -575,19 +575,19 @@ mod tests {
     /// Give `target` `access` on `share`, as the admin CLI would.
     fn grant(auth: &crate::auth::AuthService, share: &str, target: &str, access: Access) {
         let target = authz::TargetName::parse(target).unwrap();
-        auth.store()
-            .transaction(|tx| {
-                authz::within(authz::set(
-                    tx,
-                    &authz::Actor::Cli { uid: 0 },
-                    share,
-                    &target,
-                    access,
-                    0,
-                ))
-            })
-            .unwrap()
-            .unwrap();
+        authz::change_grants(auth.store(), |tx, audit| {
+            authz::set(
+                tx,
+                audit,
+                &authz::Actor::Cli { uid: 0 },
+                share,
+                &target,
+                access,
+                0,
+            )
+        })
+        .unwrap()
+        .unwrap();
     }
 
     /// A server over `shares` with no grants, and a client for it that
@@ -887,20 +887,18 @@ mod tests {
         grant(&server.auth, "docs", "everyone", Access::Read);
         assert_eq!(status(bob.clone()).await, StatusCode::OK);
 
-        server
-            .auth
-            .store()
-            .transaction(|tx| {
-                authz::within(authz::revoke_target(
-                    tx,
-                    &authz::Actor::Cli { uid: 0 },
-                    "docs",
-                    &authz::TargetName::Everyone,
-                    0,
-                ))
-            })
-            .unwrap()
-            .unwrap();
+        authz::change_grants(server.auth.store(), |tx, audit| {
+            authz::revoke_target(
+                tx,
+                audit,
+                &authz::Actor::Cli { uid: 0 },
+                "docs",
+                &authz::TargetName::Everyone,
+                0,
+            )
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(status(bob).await, StatusCode::NOT_FOUND);
         assert_eq!(status(alice).await, StatusCode::OK);
     }
