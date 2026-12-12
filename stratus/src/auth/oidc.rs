@@ -38,6 +38,10 @@ pub const SIGN_IN_TTL: i64 = 10 * 60;
 /// The most sign-ins that may be waiting at once.
 pub const MAX_PENDING: usize = 10_000;
 
+/// The most sign-ins one client address may have waiting at once, so that
+/// one caller cannot fill [`MAX_PENDING`] and lock everyone else out.
+pub const MAX_PENDING_PER_CLIENT: usize = 32;
+
 /// How far the provider's clock may be from Stratus's, in seconds.
 const LEEWAY: u64 = 60;
 
@@ -73,6 +77,10 @@ pub enum OidcError {
     #[error("too many sign-ins are in progress")]
     Busy,
 
+    /// Too many sign-ins started from this client's address are waiting.
+    #[error("too many sign-ins from this client are in progress")]
+    ClientBusy,
+
     /// The provider refused, or what it sent does not prove who the user is.
     #[error("the identity provider did not confirm the user: {0}")]
     Rejected(String),
@@ -98,6 +106,29 @@ struct Pending {
     redirect_uri: String,
     device_hash: Hash,
     expires_at: i64,
+    /// Where the sign-in was started from, counted against
+    /// [`MAX_PENDING_PER_CLIENT`].
+    client: ClientKey,
+}
+
+/// The address a sign-in is counted under: an IPv4 address, or the /64 an
+/// IPv6 address is in, since one host is commonly handed a whole /64.
+/// Requests that resolve to no address share one key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientKey(Option<std::net::IpAddr>);
+
+impl ClientKey {
+    /// The key of a request from `address`, as the router resolved it.
+    pub fn of(address: Option<std::net::IpAddr>) -> Self {
+        use std::net::{IpAddr, Ipv6Addr};
+        Self(address.map(|address| match address.to_canonical() {
+            IpAddr::V6(v6) => {
+                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+                IpAddr::V6(Ipv6Addr::from(prefix))
+            }
+            v4 => v4,
+        }))
+    }
 }
 
 /// A started sign-in, as the device needs it.
@@ -125,6 +156,9 @@ pub struct Oidc {
     username_claim: String,
     groups_claim: String,
     pending: Mutex<HashMap<String, Pending>>,
+    /// [`MAX_PENDING`] and [`MAX_PENDING_PER_CLIENT`], lowered by tests.
+    max_pending: usize,
+    max_pending_per_client: usize,
 }
 
 impl Oidc {
@@ -154,7 +188,17 @@ impl Oidc {
             username_claim: config.username_claim.clone(),
             groups_claim: config.groups_claim.clone(),
             pending: Mutex::new(HashMap::new()),
+            max_pending: MAX_PENDING,
+            max_pending_per_client: MAX_PENDING_PER_CLIENT,
         })
+    }
+
+    /// Lower the caps on waiting sign-ins, so a test can reach them.
+    #[cfg(test)]
+    pub fn with_pending_caps(mut self, total: usize, per_client: usize) -> Self {
+        self.max_pending = total;
+        self.max_pending_per_client = per_client;
+        self
     }
 
     fn client(&self) -> Client<'_> {
@@ -165,11 +209,13 @@ impl Oidc {
     }
 
     /// Start a sign-in for the device holding the secret hashed as
-    /// `device_hash`, which will receive the code at `redirect_uri`.
+    /// `device_hash`, which will receive the code at `redirect_uri`, on a
+    /// request from `client`.
     pub async fn start(
         &self,
         redirect_uri: &str,
         device_hash: Hash,
+        client: ClientKey,
         now: i64,
     ) -> Result<Started, OidcError> {
         check_loopback(redirect_uri)?;
@@ -195,7 +241,10 @@ impl Oidc {
 
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.retain(|_, p| p.expires_at > now);
-        if pending.len() >= MAX_PENDING {
+        if pending.values().filter(|p| p.client == client).count() >= self.max_pending_per_client {
+            return Err(OidcError::ClientBusy);
+        }
+        if pending.len() >= self.max_pending {
             return Err(OidcError::Busy);
         }
         pending.insert(
@@ -206,6 +255,7 @@ impl Oidc {
                 redirect_uri: redirect_uri.to_string(),
                 device_hash,
                 expires_at: now + SIGN_IN_TTL,
+                client,
             },
         );
         Ok(Started {
@@ -444,6 +494,9 @@ pub mod tests {
     pub const CLIENT_ID: &str = "stratus";
     pub const DEVICE: &str = "a-device-secret-of-at-least-forty-three-characters";
     pub const REDIRECT: &str = "http://127.0.0.1:49152/callback";
+
+    /// The client address of a sign-in no test counts.
+    const ANYWHERE: ClientKey = ClientKey(None);
 
     /// A signing key the fake provider publishes under `kid`.
     pub struct SigningKey {
@@ -766,7 +819,9 @@ pub mod tests {
     }
 
     async fn sign_in(oidc: &Oidc, idp: &FakeIdp) -> Result<Confirmed, OidcError> {
-        let started = oidc.start(REDIRECT, session::hash(DEVICE), now()).await?;
+        let started = oidc
+            .start(REDIRECT, session::hash(DEVICE), ANYWHERE, now())
+            .await?;
         let (code, state) = idp.authorize(&started.authorization_url);
         assert_eq!(state, started.state);
         oidc.complete(&state, &code, session::hash(DEVICE), now())
@@ -778,7 +833,7 @@ pub mod tests {
         let idp = FakeIdp::start().await;
         let oidc = Oidc::new(&idp.config()).unwrap();
         let started = oidc
-            .start(REDIRECT, session::hash(DEVICE), now())
+            .start(REDIRECT, session::hash(DEVICE), ANYWHERE, now())
             .await
             .unwrap();
         let url = url::Url::parse(&started.authorization_url).unwrap();
@@ -816,7 +871,7 @@ pub mod tests {
         let idp = FakeIdp::start().await;
         let oidc = Oidc::new(&idp.config()).unwrap();
         let started = oidc
-            .start(REDIRECT, session::hash(DEVICE), now())
+            .start(REDIRECT, session::hash(DEVICE), ANYWHERE, now())
             .await
             .unwrap();
         let (code, state) = idp.authorize(&started.authorization_url);
@@ -839,7 +894,7 @@ pub mod tests {
         let idp = FakeIdp::start().await;
         let oidc = Oidc::new(&idp.config()).unwrap();
         let started = oidc
-            .start(REDIRECT, session::hash(DEVICE), now())
+            .start(REDIRECT, session::hash(DEVICE), ANYWHERE, now())
             .await
             .unwrap();
         let (code, state) = idp.authorize(&started.authorization_url);
@@ -848,6 +903,85 @@ pub mod tests {
                 .await,
             Err(OidcError::UnknownSignIn)
         ));
+    }
+
+    /// One client filling its share of waiting sign-ins does not keep
+    /// another from starting one; completing or expiring sign-ins frees the
+    /// share again.
+    #[tokio::test]
+    async fn test_one_client_cannot_exhaust_the_waiting_sign_ins() {
+        let idp = FakeIdp::start().await;
+        let oidc = Oidc::new(&idp.config()).unwrap().with_pending_caps(100, 2);
+        let flooder = ClientKey::of(Some("2001:db8::1".parse().unwrap()));
+        let start = |client: ClientKey, at: i64| {
+            let oidc = &oidc;
+            async move {
+                oidc.start(REDIRECT, session::hash(DEVICE), client, at)
+                    .await
+            }
+        };
+        let first = start(flooder, now()).await.unwrap();
+        start(flooder, now()).await.unwrap();
+        // Another address in the same /64 is the same client.
+        let neighbour = ClientKey::of(Some("2001:db8::2".parse().unwrap()));
+        assert!(matches!(
+            start(neighbour, now()).await,
+            Err(OidcError::ClientBusy)
+        ));
+        start(ClientKey::of(Some("192.0.2.7".parse().unwrap())), now())
+            .await
+            .unwrap();
+        start(
+            ClientKey::of(Some("2001:db8:0:1::1".parse().unwrap())),
+            now(),
+        )
+        .await
+        .unwrap();
+
+        // Completing a sign-in, even unsuccessfully, frees its place.
+        let _ = oidc
+            .complete(&first.state, "unknown-code", session::hash(DEVICE), now())
+            .await;
+        start(flooder, now()).await.unwrap();
+        // So does expiring.
+        start(flooder, now() + SIGN_IN_TTL).await.unwrap();
+    }
+
+    /// The cap on all waiting sign-ins still holds across clients.
+    #[tokio::test]
+    async fn test_waiting_sign_ins_are_capped_in_total() {
+        let idp = FakeIdp::start().await;
+        let oidc = Oidc::new(&idp.config()).unwrap().with_pending_caps(2, 2);
+        for address in ["192.0.2.1", "192.0.2.2"] {
+            oidc.start(
+                REDIRECT,
+                session::hash(DEVICE),
+                ClientKey::of(Some(address.parse().unwrap())),
+                now(),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            oidc.start(
+                REDIRECT,
+                session::hash(DEVICE),
+                ClientKey::of(Some("192.0.2.3".parse().unwrap())),
+                now()
+            )
+            .await,
+            Err(OidcError::Busy)
+        ));
+    }
+
+    #[test]
+    fn test_client_keys_group_an_ipv6_64() {
+        let key = |a: &str| ClientKey::of(Some(a.parse().unwrap()));
+        assert_eq!(key("2001:db8::1"), key("2001:db8::ffff:1"));
+        assert_ne!(key("2001:db8::1"), key("2001:db8:0:1::1"));
+        assert_ne!(key("192.0.2.1"), key("192.0.2.2"));
+        assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
+        assert_eq!(ClientKey::of(None), ANYWHERE);
     }
 
     #[tokio::test]
@@ -865,16 +999,22 @@ pub mod tests {
         ] {
             assert!(
                 matches!(
-                    oidc.start(redirect, session::hash(DEVICE), now()).await,
+                    oidc.start(redirect, session::hash(DEVICE), ANYWHERE, now())
+                        .await,
                     Err(OidcError::BadRedirect(_))
                 ),
                 "{redirect}"
             );
         }
         assert!(
-            oidc.start("http://[::1]:4000/cb", session::hash(DEVICE), now())
-                .await
-                .is_ok()
+            oidc.start(
+                "http://[::1]:4000/cb",
+                session::hash(DEVICE),
+                ANYWHERE,
+                now()
+            )
+            .await
+            .is_ok()
         );
     }
 
@@ -969,7 +1109,7 @@ pub mod tests {
         let idp = FakeIdp::start().await;
         let oidc = Oidc::new(&idp.config()).unwrap();
         let started = oidc
-            .start(REDIRECT, session::hash(DEVICE), now())
+            .start(REDIRECT, session::hash(DEVICE), ANYWHERE, now())
             .await
             .unwrap();
         let (_, state) = idp.authorize(&started.authorization_url);
@@ -1066,7 +1206,8 @@ pub mod tests {
         config.issuer = format!("{}/", idp.issuer);
         let oidc = Oidc::new(&config).unwrap();
         assert!(matches!(
-            oidc.start(REDIRECT, session::hash(DEVICE), now()).await,
+            oidc.start(REDIRECT, session::hash(DEVICE), ANYWHERE, now())
+                .await,
             Err(OidcError::Unavailable(ProviderError::Protocol(_)))
         ));
     }
@@ -1080,7 +1221,8 @@ pub mod tests {
         config.issuer = issuer;
         let oidc = Oidc::new(&config).unwrap();
         assert!(matches!(
-            oidc.start(REDIRECT, session::hash(DEVICE), now()).await,
+            oidc.start(REDIRECT, session::hash(DEVICE), ANYWHERE, now())
+                .await,
             Err(OidcError::Unavailable(_))
         ));
     }

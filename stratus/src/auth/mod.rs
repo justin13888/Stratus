@@ -104,14 +104,19 @@ impl AuthService {
         })
     }
 
-    /// Start a sign-in for a device.
-    async fn start_sign_in(&self, request: &SignInRequest) -> Result<oidc::Started, AuthError> {
+    /// Start a sign-in for a device, on a request from `client`.
+    async fn start_sign_in(
+        &self,
+        request: &SignInRequest,
+        client: Option<std::net::IpAddr>,
+    ) -> Result<oidc::Started, AuthError> {
         session::check_device_secret(&request.device_secret).map_err(AuthError::BadRequest)?;
         let started = self
             .oidc()?
             .start(
                 &request.redirect_uri,
                 session::hash(&request.device_secret),
+                oidc::ClientKey::of(client),
                 self.now(),
             )
             .await?;
@@ -289,6 +294,12 @@ pub enum AuthError {
     #[problem(status = 404, title = "Not found")]
     NoSuchSession,
 
+    /// This client has too many sign-ins waiting to be completed. Complete
+    /// one, or wait for them to expire.
+    #[error("too many sign-ins from this client are waiting to be completed")]
+    #[problem(status = 429, title = "Too many sign-ins")]
+    TooManySignIns,
+
     /// The identity provider could not be asked. Try again later.
     #[error("the identity provider could not be reached")]
     #[problem(status = 502, title = "Identity provider unavailable")]
@@ -319,6 +330,7 @@ impl From<OidcError> for AuthError {
             OidcError::BadRedirect(reason) => AuthError::BadRequest(reason),
             OidcError::UnknownSignIn => AuthError::UnknownSignIn,
             OidcError::Busy => AuthError::NotConfigured,
+            OidcError::ClientBusy => AuthError::TooManySignIns,
             OidcError::Rejected(reason) => {
                 warn!("Sign-in rejected: {}", reason);
                 AuthError::Rejected
@@ -458,12 +470,14 @@ pub struct SessionPath {
 ///
 /// Open the returned URL in the system browser. The provider redirects back
 /// to `redirect_uri` with `code` and `state`; complete the sign-in with them.
+/// One client address may have only a few sign-ins waiting at once.
 #[kynos::post("/auth/sign-in")]
 pub async fn start_sign_in(
     Inject(auth): Inject<AuthService>,
+    forwarded: kynos::http::forwarded::Forwarded,
     Json(request): Json<SignInRequest>,
 ) -> Result<Json<SignInStarted>, AuthError> {
-    let started = auth.start_sign_in(&request).await?;
+    let started = auth.start_sign_in(&request, forwarded.client()).await?;
     Ok(Json(SignInStarted {
         authorization_url: started.authorization_url,
         state: started.state,
@@ -755,6 +769,26 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::SERVICE_UNAVAILABLE);
+        client.assert_conformance();
+    }
+
+    /// A client with too many sign-ins waiting is told so with a 429, not
+    /// the 503 the total cap answers.
+    #[tokio::test]
+    async fn test_a_client_with_too_many_waiting_sign_ins_is_refused() {
+        let idp = FakeIdp::start().await;
+        let oidc = Oidc::new(&idp.config()).unwrap().with_pending_caps(100, 1);
+        let client = client(service(Some(oidc), None));
+        let start = || {
+            client
+                .post("/auth/sign-in")
+                .json(&json!({"redirect_uri": REDIRECT, "device_secret": DEVICE}))
+                .send()
+        };
+        start().await.assert_status(StatusCode::OK);
+        let refused = start().await;
+        refused.assert_status(StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.json_at::<String>("/title"), "Too many sign-ins");
         client.assert_conformance();
     }
 
