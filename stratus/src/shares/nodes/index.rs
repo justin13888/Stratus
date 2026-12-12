@@ -279,6 +279,28 @@ pub fn sync_children(
         .collect()
 }
 
+/// Record that the entry `id` was moved into the directory `parent` as
+/// `name`, so it keeps its ID, and so does everything under it. An ID still
+/// indexed under that name is retired: the move found nothing there.
+pub fn rename(
+    tx: &Transaction<'_>,
+    share: &str,
+    id: NodeId,
+    parent: NodeId,
+    name: &[u8],
+) -> rusqlite::Result<()> {
+    if let Some(stale) = find_child(tx, parent, name)?
+        && stale != id
+    {
+        retire(tx, share, stale)?;
+    }
+    tx.execute(
+        "UPDATE nodes SET parent = ?3, name = ?4 WHERE id = ?1 AND share = ?2",
+        params![id.0.as_slice(), share, parent.0.as_slice(), name],
+    )?;
+    Ok(())
+}
+
 /// Retire `id` and every entry under it: their IDs become unknown, and the
 /// share's epoch moves forward. Retiring an ID that is not indexed does
 /// nothing.
@@ -380,6 +402,36 @@ mod tests {
                 let unchanged = epoch(tx, "s")?;
                 retire(tx, "s", NodeId::random())?;
                 assert_eq!(epoch(tx, "s")?, unchanged);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_a_renamed_entry_keeps_its_id_and_its_subtree() {
+        let (_dir, store) = store();
+        store
+            .transaction(|tx| {
+                let root = root(tx, "s")?;
+                let a = child(tx, "s", root, b"a")?;
+                let inner = child(tx, "s", a, b"inner")?;
+                let b = child(tx, "s", root, b"b")?;
+                let stale = child(tx, "s", b, b"moved")?;
+                let before = epoch(tx, "s")?;
+
+                rename(tx, "s", a, b, b"moved")?;
+                assert_eq!(
+                    path(tx, "s", inner)?,
+                    Some(vec![b"b".to_vec(), b"moved".to_vec(), b"inner".to_vec()])
+                );
+                assert_eq!(find_child(tx, root, b"a")?, None);
+                assert_eq!(find_child(tx, b, b"moved")?, Some(a));
+                // The ID left under the name is retired, and only it.
+                assert_eq!(get(tx, "s", stale)?, None);
+                assert!(epoch(tx, "s")? > before);
+                let after = epoch(tx, "s")?;
+                rename(tx, "s", a, root, b"a")?;
+                assert_eq!(epoch(tx, "s")?, after, "nothing was retired");
                 Ok(())
             })
             .unwrap();

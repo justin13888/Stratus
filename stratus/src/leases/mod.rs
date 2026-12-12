@@ -462,6 +462,56 @@ impl Leases {
         })
     }
 
+    /// Whether `holder` may change the share's tree now, inside the caller's
+    /// transaction so the change commits with the check that allowed it.
+    ///
+    /// A change moves or deletes the entries `moved`, and adds entries to the
+    /// directories `into`. Each is refused while another holder holds a live
+    /// exclusive lease that covers it: on a moved entry, inside it, or around
+    /// it, or on a directory added to or around one. The change acts as an
+    /// exclusive subtree lease `holder` takes and releases at once, so the
+    /// holder's own leases never stand in its way, and shared leases never
+    /// do: an open file survives being moved.
+    pub fn check_change_in(
+        &self,
+        tx: &Transaction<'_>,
+        share: &str,
+        holder: i64,
+        (moved, into): (&[NodeId], &[NodeId]),
+    ) -> rusqlite::Result<Result<(), Refusal>> {
+        let now = self.now(tx);
+        self.purge(tx, share, now)?;
+        let others: Vec<NodeId> = {
+            let mut stmt = tx.prepare(
+                "SELECT node FROM leases
+                 WHERE share = ?1 AND holder <> ?2 AND mode = 'exclusive'",
+            )?;
+            stmt.query_map(params![share, holder], |row| NodeId::from_blob(row.get(0)?))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if others.is_empty() {
+            return Ok(Ok(()));
+        }
+        // The entries each change reaches: itself and every directory around
+        // it.
+        let mut around: Vec<NodeId> = Vec::new();
+        for &node in moved.iter().chain(into) {
+            around.push(node);
+            around.extend(index::ancestors(tx, share, node)?.unwrap_or_default());
+        }
+        for leased in others {
+            if around.contains(&leased) {
+                return Ok(Err(Refusal::Conflict));
+            }
+            // A lease inside a moved entry.
+            let inside = index::ancestors(tx, share, leased)?.unwrap_or_default();
+            if moved.iter().any(|node| inside.contains(node)) {
+                return Ok(Err(Refusal::Conflict));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// [`Leases::check_write`], inside the caller's transaction, so a write
     /// can commit what it did with the check that allowed it.
     fn check_write_in(
@@ -666,6 +716,39 @@ mod tests {
             .acquire("t", other, 1, Mode::Shared)
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn test_changes_are_held_back_by_other_holders_exclusive_leases() {
+        let fx = Fixture::new();
+        let change = |holder, moved: &[NodeId], into: &[NodeId]| {
+            fx.store
+                .transaction(|tx| fx.leases.check_change_in(tx, "s", holder, (moved, into)))
+                .unwrap()
+        };
+        // Shared leases hold nothing back.
+        fx.grant(fx.g, 2, Mode::Shared);
+        assert_eq!(change(1, &[fx.g], &[fx.d]), Ok(()));
+
+        // A writer inside `d` holds back moving `f` or `d`, not `g`.
+        fx.grant(fx.f, 2, Mode::Exclusive);
+        assert_eq!(change(1, &[fx.f], &[fx.root]), Err(Refusal::Conflict));
+        assert_eq!(change(1, &[fx.d], &[fx.root]), Err(Refusal::Conflict));
+        assert_eq!(change(1, &[fx.g], &[fx.root]), Ok(()));
+        // Nor does it hold back its own holder.
+        assert_eq!(change(2, &[fx.d], &[fx.root]), Ok(()));
+        // It expires, and holds nothing back after.
+        fx.at(TTL.as_millis().try_into().unwrap());
+        assert_eq!(change(1, &[fx.d], &[fx.root]), Ok(()));
+
+        // A subtree lease on `d` holds back what is inside it, and adding to
+        // it, but not adding next to it.
+        fx.grant(fx.d, 2, Mode::Exclusive);
+        assert_eq!(change(1, &[fx.f], &[fx.root]), Err(Refusal::Conflict));
+        assert_eq!(change(1, &[fx.g], &[fx.d]), Err(Refusal::Conflict));
+        assert_eq!(change(1, &[], &[fx.d]), Err(Refusal::Conflict));
+        assert_eq!(change(1, &[fx.g], &[fx.root]), Ok(()));
+        assert_eq!(change(1, &[], &[fx.root]), Ok(()));
     }
 
     #[test]

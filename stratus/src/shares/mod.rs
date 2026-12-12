@@ -4,17 +4,19 @@
 //! sent as `%2F`: kynos routes no catch-all, and one parameter is a path
 //! template the API document can state truthfully. The file API addressed by
 //! node IDs (`nodes`, #19) reads without paths, and is the only way to write
-//! (`nodes::writes`, #2); these path endpoints read and delete.
+//! (`nodes::writes`, #2), create directories, move, or delete into the trash
+//! (#8); these path endpoints only read. Nothing deletes by path: a delete
+//! moves the entry into the trash, through the node API.
 
 pub use directory::Listing;
 pub use file::AnyMedia;
 pub use state::ShareState;
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::PathBuf;
 
 use kynos::prelude::*;
 use kynos::response::range::served::{Conditions, Delivery};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::auth::user::{Home, claim_home};
 use crate::auth::{AccessToken, User};
@@ -97,18 +99,6 @@ pub async fn get_entry(
     };
     record_share_request(&state, &entry.share, bytes_served, result.is_ok());
     result.map(|(_, delivery)| delivery)
-}
-
-/// Deletes a file, or a directory and everything in it, from a share.
-#[kynos::delete("/shares/{share}/entries/{path}")]
-pub async fn delete_entry(
-    Auth(caller): Auth<AccessToken>,
-    Inject(state): Inject<LocalShares>,
-    Path(entry): Path<SharedPath>,
-) -> Result<NoContent, ShareError> {
-    let result = delete(&state, &caller.user, &entry.share, &entry.path).await;
-    record_share_request(&state, &entry.share, 0, result.is_ok());
-    result.map(|()| NoContent)
 }
 
 /// The share label a request is counted under: the configured name it
@@ -250,6 +240,7 @@ async fn own_home<V: Vfs>(
         Ok(metadata) if metadata.is_dir && !metadata.is_symlink => Ok(Share {
             path,
             homes: false,
+            volume: homes.volume.clone(),
             journals: homes.journals.clone(),
         }),
         Ok(_) => {
@@ -371,91 +362,6 @@ async fn read<V: Vfs>(
     }
     let delivery = file::serve_file(&resolved.path, conditions, &state.vfs).await?;
     Ok((resolved.metadata.len, delivery))
-}
-
-/// Delete the file or directory at `file_path` in the share.
-async fn delete<V: Vfs>(
-    state: &ShareState<V>,
-    user: &User,
-    share_name: &str,
-    file_path: &str,
-) -> Result<(), ShareError> {
-    let share = &authorized_share(state, user, share_name, Access::Write).await?;
-
-    // Only plain names may address what is deleted. A `.` or `..` segment can
-    // name the share root itself, and a trailing `/` makes `metadata` follow a
-    // final symlink, hiding it from the symlink check; rebuilding the path
-    // from its components drops the trailing `/` and lets the rest be refused.
-    let mut requested_path = share.path.clone();
-    let mut components = 0;
-    for component in FsPath::new(file_path).components() {
-        match component {
-            std::path::Component::Normal(name) => {
-                requested_path.push(name);
-                components += 1;
-            }
-            _ => {
-                return Err(ShareError::BadPath(
-                    "the path must not contain '.', '..', or a leading '/'",
-                ));
-            }
-        }
-    }
-    if components == 0 {
-        return Err(ShareError::BadPath("cannot delete the share root"));
-    }
-
-    let canonical_share_path = canonical_root(&state.vfs, share).await?;
-
-    let metadata = state
-        .vfs
-        .metadata(&requested_path)
-        .await
-        .map_err(|_| ShareError::PathNotFound)?;
-
-    if metadata.is_symlink {
-        return Err(ShareError::Forbidden("the path is a symlink"));
-    }
-
-    let is_within_base = state
-        .vfs
-        .validate_path_within_base(&requested_path, &canonical_share_path)
-        .await
-        .map_err(|e| {
-            warn!("Path validation error: {}", e);
-            ShareError::Internal
-        })?;
-    if !is_within_base {
-        warn!(
-            "Delete path traversal attempt: {:?} escapes {:?}",
-            requested_path, canonical_share_path
-        );
-        return Err(ShareError::Forbidden("the path leaves the share"));
-    }
-
-    // A real directory reached through an intermediate symlink (`up/share`
-    // with `up -> ..`) can still be the share root.
-    if let Ok(resolved) = state.vfs.canonicalize(&requested_path).await
-        && resolved == canonical_share_path
-    {
-        return Err(ShareError::BadPath("cannot delete the share root"));
-    }
-
-    let result = if metadata.is_dir {
-        state.vfs.remove_dir_all(&requested_path).await
-    } else {
-        state.vfs.remove_file(&requested_path).await
-    };
-
-    result.map_err(|e| {
-        warn!("Failed to delete {:?}: {}", requested_path, e);
-        ShareError::Internal
-    })?;
-    info!(
-        "User {:?} deleted {:?} from share '{}'",
-        user.username, requested_path, share_name
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -634,20 +540,6 @@ mod tests {
         client.assert_conformance();
     }
 
-    #[tokio::test]
-    async fn test_anonymous_callers_cannot_write() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("keep.txt"), "kept").unwrap();
-        let client = anonymous(one_share("pub", dir.path()));
-        client
-            .delete("/shares/pub/entries/keep.txt")
-            .send()
-            .await
-            .assert_status(StatusCode::UNAUTHORIZED);
-        assert!(dir.path().join("keep.txt").exists());
-        client.assert_conformance();
-    }
-
     // ---- Homes ----
 
     /// The home share over `dir`, as a volume declaring homes there gives.
@@ -690,12 +582,6 @@ mod tests {
         for other in [&bob, &root] {
             client
                 .get("/shares/home/entries/notes.txt")
-                .bearer(other)
-                .send()
-                .await
-                .assert_status(StatusCode::NOT_FOUND);
-            client
-                .delete("/shares/home/entries/notes.txt")
                 .bearer(other)
                 .send()
                 .await
@@ -824,12 +710,6 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::NOT_FOUND);
-        client
-            .delete("/shares/private/entries/secret.txt")
-            .bearer(&alice)
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
         assert!(dir.path().join("secret.txt").exists());
 
         let as_admin = client
@@ -842,9 +722,10 @@ mod tests {
         client.assert_conformance();
     }
 
-    /// Read lets a caller list and download, and nothing more.
+    /// Read lets a caller list and download. That it writes nothing is the
+    /// node API's to show: no path endpoint writes.
     #[tokio::test]
-    async fn test_read_grant_reads_and_cannot_write() {
+    async fn test_read_grant_lists_and_downloads() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("keep.txt"), "kept").unwrap();
         let server = Server::new(one_share("docs", dir.path()));
@@ -864,13 +745,6 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::OK);
-        client
-            .delete("/shares/docs/entries/keep.txt")
-            .bearer(&alice)
-            .send()
-            .await
-            .assert_status(StatusCode::FORBIDDEN);
-        assert!(dir.path().join("keep.txt").exists());
         client.assert_conformance();
     }
 
@@ -1055,80 +929,31 @@ mod tests {
             .assert_status(StatusCode::FORBIDDEN);
     }
 
-    // ---- Deletes ----
-
+    /// Nothing deletes by path: a delete goes through the node API, into
+    /// the trash.
     #[tokio::test]
-    async fn test_delete() {
+    async fn test_nothing_deletes_by_path() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("to_delete.txt"), "gone").unwrap();
-        std::fs::create_dir_all(dir.path().join("tree/inner")).unwrap();
-        std::fs::write(dir.path().join("tree/inner/f"), "f").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "kept").unwrap();
         let client = alice(one_share("rw", dir.path()));
-
-        client
-            .delete("/shares/rw/entries/to_delete.txt")
-            .send()
-            .await
-            .assert_status(StatusCode::NO_CONTENT);
-        assert!(!dir.path().join("to_delete.txt").exists());
-        client
-            .delete("/shares/rw/entries/tree")
-            .send()
-            .await
-            .assert_status(StatusCode::NO_CONTENT);
-        assert!(!dir.path().join("tree").exists());
-        client
-            .delete("/shares/rw/entries/phantom.txt")
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
-        client.assert_conformance();
+        let response = client.delete("/shares/rw/entries/keep.txt").send().await;
+        assert!(
+            response.status() == StatusCode::METHOD_NOT_ALLOWED
+                || response.status() == StatusCode::NOT_FOUND,
+            "{}",
+            response.status()
+        );
+        assert!(dir.path().join("keep.txt").exists());
     }
 
     // ---- Regressions found by the path properties below ----
 
-    /// Send `method uri` as alice to a writable share over `fx.share`.
-    async fn send_to_fixture(
-        fx: &crate::path_props::Fixture,
-        method: &str,
-        uri: &str,
-    ) -> StatusCode {
+    /// Send `GET uri` as alice to a writable share over `fx.share`.
+    async fn send_to_fixture(fx: &crate::path_props::Fixture, uri: &str) -> StatusCode {
         let client = alice(one_share("s", &fx.share));
-        let request = match method {
-            "GET" => client.get(uri),
-            _ => client.delete(uri),
-        };
-        let status = request.send().await.status();
+        let status = client.get(uri).send().await.status();
         client.assert_conformance();
         status
-    }
-
-    #[tokio::test]
-    async fn test_delete_dot_segments_cannot_reach_share_root() {
-        for uri in [
-            "/shares/s/entries/.",
-            "/shares/s/entries/sub%2F..",
-            "/shares/s/entries/%2e",
-            "/shares/s/entries/up%2Fshare",
-        ] {
-            let fx = crate::path_props::Fixture::new();
-            let before = crate::path_props::snapshot(&fx.share);
-            let status = send_to_fixture(&fx, "DELETE", uri).await;
-            assert!(
-                status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
-                "{uri}: {status}"
-            );
-            assert_eq!(crate::path_props::snapshot(&fx.share), before, "{uri}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_delete_trailing_slash_does_not_hide_symlink() {
-        let fx = crate::path_props::Fixture::new();
-        let before = crate::path_props::snapshot(&fx.share);
-        let status = send_to_fixture(&fx, "DELETE", "/shares/s/entries/inner_link%2F").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(crate::path_props::snapshot(&fx.share), before);
     }
 
     #[tokio::test]
@@ -1141,7 +966,7 @@ mod tests {
             "/shares/s/entries/inner_link%2F..%2F..%2Foutside%2Foutside-secret.txt",
         ] {
             let fx = crate::path_props::Fixture::new();
-            let status = send_to_fixture(&fx, "GET", uri).await;
+            let status = send_to_fixture(&fx, uri).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
         }
     }
@@ -1154,7 +979,7 @@ mod tests {
             "/shares/s/entries/inner_link",
         ] {
             let fx = crate::path_props::Fixture::new();
-            let status = send_to_fixture(&fx, "GET", uri).await;
+            let status = send_to_fixture(&fx, uri).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
         }
     }
@@ -1192,13 +1017,12 @@ mod tests {
             })]
 
             /// Whatever path a writer sends, with any spelling of separators
-            /// and dots: nothing outside the share is read or deleted; a
-            /// request that fails leaves the share as it was; the share root
-            /// survives every delete; and every response is one the API
-            /// document declares.
+            /// and dots: nothing outside the share is read; a read leaves the
+            /// share as it was; and every response is one the API document
+            /// declares.
             #[test]
             fn requests_never_escape_the_share(
-                method in 0u8..3,
+                method in 0u8..2,
                 segs in segments(),
                 spelling in uri_spelling(),
             ) {
@@ -1216,8 +1040,7 @@ mod tests {
                     .block_on(async {
                         let response = match method {
                             0 => client.get(&format!("/shares/s/entries/{encoded}")).send().await,
-                            1 => client.get(&format!("/shares/s/listing/{encoded}")).send().await,
-                            _ => client.delete(&format!("/shares/s/entries/{encoded}")).send().await,
+                            _ => client.get(&format!("/shares/s/listing/{encoded}")).send().await,
                         };
                         (response.status(), String::from_utf8_lossy(response.bytes()).into_owned())
                     });
@@ -1234,17 +1057,7 @@ mod tests {
                     prop_assert!(!body.contains(OUTSIDE_CONTENT), "outside file served ({})", status);
                     prop_assert!(!body.contains(OUTSIDE_NAME), "outside directory listed ({})", status);
                 }
-                match method {
-                    0 | 1 => prop_assert_eq!(snapshot(&fx.share), share_before, "read changed the share"),
-                    _ => {
-                        if !status.is_success() {
-                            prop_assert_eq!(
-                                snapshot(&fx.share), share_before,
-                                "failed delete ({}) changed the share", status
-                            );
-                        }
-                    }
-                }
+                prop_assert_eq!(snapshot(&fx.share), share_before, "read changed the share");
             }
         }
     }

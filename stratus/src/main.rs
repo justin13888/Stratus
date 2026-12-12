@@ -173,12 +173,15 @@ pub fn router(middleware: &middleware::MiddlewareConfig) -> Result<Sealed<App>> 
             shares::list_share_root,
             shares::list_share_directory,
             shares::get_entry,
-            shares::delete_entry,
             shares::nodes::get_root,
             shares::nodes::get_node,
             shares::nodes::list_children,
             shares::nodes::lookup_child,
             shares::nodes::read_content,
+            shares::nodes::tree::move_node,
+            shares::nodes::trash::delete_node,
+            shares::nodes::trash::list_trash,
+            shares::nodes::trash::restore_trash_item,
             shares::nodes::feed::watch_changes,
             shares::nodes::leases::acquire_lease,
             shares::nodes::leases::renew_lease,
@@ -288,6 +291,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         security: security_config,
         oidc: oidc_config,
         sessions: sessions_config,
+        trash: trash_config,
         volumes,
         shares: _,
     } = config;
@@ -367,6 +371,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     app.shares.max_range = network_config.max_request_size;
     // Held while the server runs: the change feeds stop when it is dropped.
     let _watching = shares::nodes::feed::watch(&app.shares);
+    shares::nodes::trash::purge_periodically(app.shares.clone(), trash_config.retention());
     let service = router(&middleware_config)?
         .build(app)
         .map_err(|e| eyre!("Failed to build the service: {e}"))?;

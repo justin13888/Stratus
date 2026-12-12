@@ -37,9 +37,10 @@ use kynos::schema::registry::Registry;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-use super::index::{self, NodeId};
+use super::index::NodeId;
 use super::leases::LeaseError;
-use super::{Node, NodePath, Share, blocking, node, parse_id};
+use super::tree::{TreeError, checked_name};
+use super::{Node, NodePath, Share, blocking, parse_id};
 use crate::auth::AccessToken;
 use crate::errors::ShareError;
 use crate::leases::{LeaseId, Leases, Refusal};
@@ -103,11 +104,6 @@ pub enum WriteError {
         type = "urn:stratus:problem:write-in-progress"
     )]
     Busy,
-
-    /// An entry already holds the name.
-    #[error("an entry already holds that name")]
-    #[problem(status = 409, title = "Name taken")]
-    Exists,
 
     /// The range, or the body sent for it, is not one that can be written.
     /// The detail says why.
@@ -435,63 +431,32 @@ fn parse_lease(text: &str) -> Result<LeaseId, WriteError> {
 /// Creates a file, empty, or a directory in a directory, and gives its ID.
 ///
 /// Never replaces an entry: a name already taken is refused. A file is then
-/// written by ranges under an exclusive lease.
+/// written by ranges under an exclusive lease. Creating is refused while
+/// another user's live exclusive lease covers the directory.
 #[kynos::post("/shares/{share}/nodes/{id}/children")]
 pub async fn create_child(
     Auth(caller): Auth<AccessToken>,
     Inject(state): Inject<LocalShares>,
     Path(parent): Path<NodePath>,
     Json(request): Json<NewChild>,
-) -> Result<Created, WriteError> {
+) -> Result<Created, TreeError> {
     let result = async {
         let share =
             Share::authorize_for(&state, &caller.user, &parent.share, Access::Write).await?;
         let id = parse_id(&parent.id)?;
-        crate::names::check(std::ffi::OsStr::new(&request.name))
-            .map_err(|invalid| ShareError::BadPath(invalid.reason()))?;
-        let username = caller.user.username.clone();
-        blocking(move || {
-            let names = share.names(id)?;
-            let name = request.name.into_bytes();
-            let kind = match request.kind {
-                EntryKind::File => Kind::File,
-                EntryKind::Directory => Kind::Directory,
-            };
-            let root = share.open_root()?;
-            match root.stat(&names) {
-                Ok(meta) if meta.kind == Kind::Directory => {}
-                Ok(meta) if meta.kind == Kind::File => {
-                    return Err(ShareError::WrongKind("the node is a file, not a directory").into());
-                }
-                Ok(_) => return Err(share.retire(id).into()),
-                Err(e) => return Err(share.unreachable(id, &e).into()),
-            }
-            let meta = match root.create(&names, &name, kind) {
-                Ok(meta) => meta,
-                Err(e)
-                    if rustix::io::Errno::from_io_error(&e) == Some(rustix::io::Errno::EXIST) =>
-                {
-                    return Err(WriteError::Exists);
-                }
-                Err(e) => return Err(share.unreachable(id, &e).into()),
-            };
-            let (child, epoch) = share
-                .store
-                .transaction(|tx| {
-                    let child = index::child(tx, &share.key, id, &name)?;
-                    Ok((child, index::epoch(tx, &share.key)?))
-                })
-                .map_err(ShareError::from)?;
-            info!(
-                "User {:?} created {:?} in node {} of share '{}'",
-                username,
-                String::from_utf8_lossy(&name),
-                id,
-                share.name
-            );
-            node(child, &name, meta, epoch).ok_or_else(|| ShareError::Internal.into())
-        })
-        .await
+        let name = checked_name(&request.name)?;
+        let kind = match request.kind {
+            EntryKind::File => Kind::File,
+            EntryKind::Directory => Kind::Directory,
+        };
+        let leases = state.leases.clone();
+        let holder = caller.user.id;
+        let created = blocking(move || share.create(&leases, holder, (id, name, kind))).await?;
+        info!(
+            "User {:?} created {:?} as node {} in share '{}'",
+            caller.user.username, created.name, created.id, parent.share
+        );
+        Ok::<_, TreeError>(created)
     }
     .await;
     record_share_request(&state, &parent.share, 0, result.is_ok());
