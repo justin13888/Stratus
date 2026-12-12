@@ -2,12 +2,16 @@
 //! what is acknowledged, and what a commit makes of it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use kynos::http::StatusCode;
 use kynos::test::{TestClient, TestResponse};
 use serde::Deserialize;
 
+use crate::leases::{Clock, Leases};
 use crate::middleware::MiddlewareConfig;
 use crate::shares::authz::{self, Access};
 use crate::test_utils::share_at;
@@ -23,6 +27,16 @@ struct Server {
 
 impl Server {
     fn new(dir: &std::path::Path, grants: &[(&str, Access)], max_range: u64) -> Self {
+        Self::with_leases(dir, grants, max_range, None)
+    }
+
+    /// [`Server::new`], with leases living `ttl` on `clock` where given.
+    fn with_leases(
+        dir: &std::path::Path,
+        grants: &[(&str, Access)],
+        max_range: u64,
+        leases: Option<(Arc<dyn Clock>, Duration)>,
+    ) -> Self {
         let auth = crate::auth::testing::service(None, None);
         let mut tokens = HashMap::new();
         for (user, level) in grants {
@@ -45,6 +59,9 @@ impl Server {
         let shares = HashMap::from([("s".to_string(), share_at(dir))]);
         let mut app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
         app.shares.max_range = max_range;
+        if let Some((clock, ttl)) = leases {
+            app.shares.leases = Leases::with_clock(app.shares.store.clone(), clock, ttl);
+        }
         let router = crate::router(&MiddlewareConfig::default()).unwrap();
         Self {
             client: TestClient::new(router.build(app).unwrap()),
@@ -767,4 +784,54 @@ async fn test_a_range_dropped_mid_body_is_sent_again() {
     assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"bbbbbbbb");
     drop(more);
     server.client.assert_conformance();
+}
+
+/// A clock the test sets, in milliseconds.
+struct Fixed(AtomicU64);
+
+impl Clock for Fixed {
+    fn now_millis(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A lease that expires without being released loses its journal, with
+/// what it held, once the next lease opens a journal.
+#[tokio::test]
+async fn test_an_expired_lease_loses_its_journal() {
+    const TTL: Duration = Duration::from_secs(60);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f"), "").unwrap();
+    std::fs::write(dir.path().join("g"), "").unwrap();
+    let clock = Arc::new(Fixed(AtomicU64::new(0)));
+    let server = Server::with_leases(
+        dir.path(),
+        &[("alice", Access::Write)],
+        1024,
+        Some((clock.clone(), TTL)),
+    );
+    let f = server.lookup("alice", "f").await;
+    let g = server.lookup("alice", "g").await;
+
+    let expiring = server.lease("alice", &f.id).await;
+    server
+        .write(&f.id, &expiring, &f.version, 0, b"abc")
+        .await
+        .assert_status(StatusCode::OK);
+    assert!(journal_path(&expiring).is_file());
+
+    clock.0.store(TTL.as_millis() as u64 + 1, Ordering::SeqCst);
+    let next = server.lease("alice", &g.id).await;
+    server
+        .write(&g.id, &next, &g.version, 0, b"xyz")
+        .await
+        .assert_status(StatusCode::OK);
+    assert!(journal_path(&next).is_file());
+    assert!(
+        !journal_path(&expiring).exists(),
+        "the expired lease's journal was kept"
+    );
+    assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"");
+    server.release("alice", &next).await;
+    assert!(!journal_path(&next).exists());
 }
