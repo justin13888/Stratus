@@ -4,11 +4,10 @@ use tracing::debug;
 
 /// Permission level for a share
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)]
 pub enum Permission {
-    None,
     Read,
     Write,
+    #[cfg_attr(not(test), expect(dead_code, reason = "no operation needs admin yet"))]
     Admin,
 }
 
@@ -97,7 +96,6 @@ pub fn check_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     fn create_share_config(
         read_list: Vec<String>,
@@ -131,11 +129,7 @@ mod tests {
     }
 
     fn create_user(username: &str, groups: Vec<&str>) -> User {
-        User {
-            username: username.to_string(),
-            groups: groups.iter().map(|s| s.to_string()).collect(),
-            metadata: HashMap::new(),
-        }
+        User::new(username).with_groups(groups.iter().map(|s| s.to_string()).collect())
     }
 
     #[test]

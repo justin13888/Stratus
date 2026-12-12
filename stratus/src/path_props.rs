@@ -117,7 +117,7 @@ pub fn uri_spelling() -> impl Strategy<Value = UriSpelling> {
         })
 }
 
-/// Percent-encode `segments` into a URI path suffix that axum decodes back to
+/// Percent-encode `segments` into a URI path suffix that the router decodes back to
 /// `segments` joined by `/` (with a leading `/` when `leading_separator`).
 pub fn encode_uri_path(segments: &[String], spelling: &UriSpelling) -> String {
     let mut out = String::new();
@@ -166,14 +166,12 @@ pub fn decoded_path(segments: &[String], spelling: &UriSpelling) -> String {
 ///     up          -> root                      (parent of the share)
 ///   outside/
 ///     outside-secret.txt
-///   cache/         (directory-listing cache)
 /// ```
 pub struct Fixture {
     _root: tempfile::TempDir,
     pub root: PathBuf,
     pub share: PathBuf,
     pub outside: PathBuf,
-    pub cache: PathBuf,
 }
 
 impl Fixture {
@@ -182,10 +180,8 @@ impl Fixture {
         let root = tmp.path().to_path_buf();
         let share = root.join("share");
         let outside = root.join("outside");
-        let cache = root.join("cache");
         std::fs::create_dir_all(share.join("sub")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(share.join("inside.txt"), "inside").unwrap();
         std::fs::write(share.join("sub/nested.txt"), "nested").unwrap();
         std::fs::write(outside.join(OUTSIDE_NAME), OUTSIDE_CONTENT).unwrap();
@@ -199,7 +195,6 @@ impl Fixture {
             root,
             share,
             outside,
-            cache,
         }
     }
 

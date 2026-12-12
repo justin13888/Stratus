@@ -1,93 +1,60 @@
-use axum::{
-    http::StatusCode,
-    response::{Html, IntoResponse, Response},
-};
 use futures::StreamExt;
+use kynos::Schema;
+use serde::Serialize;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 use tracing::{debug, warn};
 
-use super::html::generate_directory_html;
 use crate::config::ShareConfig;
-use crate::errors::ShareError;
+use crate::errors::{ShareError, VfsError};
 use crate::vfs::Vfs;
 
-#[derive(Debug)]
-pub struct DirEntry {
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub modified: Option<std::time::SystemTime>,
+/// What a directory entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Schema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    File,
+    Directory,
 }
 
-pub async fn serve_directory_listing<V: Vfs>(
-    share_name: &str,
-    relative_path: &str,
+/// One entry of a directory listing.
+#[derive(Debug, Schema, Serialize)]
+pub struct DirEntry {
+    /// The entry's name within the directory.
+    pub name: String,
+    /// Whether it is a file or a directory.
+    pub kind: EntryKind,
+    /// Its size in bytes, as the filesystem reports it.
+    pub size: u64,
+    /// When it was last modified, in seconds since the Unix epoch, where the
+    /// filesystem records it.
+    pub modified: Option<u64>,
+}
+
+/// A directory's entries, directories first and then by name.
+#[derive(Debug, Schema, Serialize)]
+pub struct Listing {
+    /// The entries the share shows: hidden, excluded and escaping entries are
+    /// left out.
+    pub entries: Vec<DirEntry>,
+}
+
+/// List the directory at `dir_path`.
+pub async fn list_directory<V: Vfs>(
     dir_path: &Path,
     share_config: &ShareConfig,
-    cache_dir: &Path,
     canonical_share_path: &Path,
     vfs: &V,
-) -> Response {
-    use std::time::Instant;
-    let start = Instant::now();
-
-    // Create cache directory if it doesn't exist
-    if let Err(e) = vfs.create_dir_all(cache_dir).await {
-        warn!("Failed to create cache directory: {}", e);
-    }
-
-    // Generate cache key from path
-    let cache_key = format!("{}/{}", share_name, relative_path);
-    let cache_file = cache_dir.join(format!(
-        "{}.html",
-        cache_key.replace('/', "_").replace("..", "_")
-    ));
-
-    // Check cache with mtime validation
-    if let (Ok(cache_metadata), Ok(dir_metadata)) = (
-        vfs.metadata(&cache_file).await,
-        vfs.metadata(dir_path).await,
-    ) && let (Some(cache_mtime), Some(dir_mtime)) =
-        (cache_metadata.modified, dir_metadata.modified)
-        && cache_mtime > dir_mtime // Cache is valid if newer than directory
-        && let Ok(cached_html) = vfs.read_to_string(&cache_file).await
-    {
-        return Html(cached_html).into_response();
-    }
-
-    // Generate fresh listing
-    let entries =
-        match read_directory_entries(dir_path, share_config, canonical_share_path, vfs).await {
-            Ok(e) => e,
-            Err(e) => {
-                warn!("Failed to read directory {:?}: {}", dir_path, e);
-                crate::metrics::record_file_operation("read_directory", start.elapsed());
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to read directory",
-                )
-                    .into_response();
-            }
-        };
-
+) -> Result<Listing, ShareError> {
+    let start = std::time::Instant::now();
+    let entries = read_directory_entries(dir_path, share_config, canonical_share_path, vfs)
+        .await
+        .map_err(|e| {
+            warn!("Failed to read directory {:?}: {}", dir_path, e);
+            ShareError::Internal
+        });
     crate::metrics::record_file_operation("read_directory", start.elapsed());
-
-    let html = generate_directory_html(share_name, relative_path, entries);
-
-    // Cache asynchronously in background
-    let cache_file_clone = cache_file.clone();
-    let html_clone = html.clone();
-    let vfs_clone = vfs.clone();
-    tokio::spawn(async move {
-        if let Err(e) = vfs_clone
-            .write(&cache_file_clone, html_clone.as_bytes())
-            .await
-        {
-            warn!("Failed to cache directory listing: {}", e);
-        }
-    });
-
-    Html(html).into_response()
+    Ok(Listing { entries: entries? })
 }
 
 async fn read_directory_entries<V: Vfs>(
@@ -95,7 +62,7 @@ async fn read_directory_entries<V: Vfs>(
     share_config: &ShareConfig,
     canonical_share_path: &Path,
     vfs: &V,
-) -> Result<Vec<DirEntry>, ShareError> {
+) -> Result<Vec<DirEntry>, VfsError> {
     let mut entries = Vec::with_capacity(256); // Pre-allocate for better performance
     let mut vfs_entries = vfs.read_dir(dir_path);
 
@@ -119,9 +86,7 @@ async fn read_directory_entries<V: Vfs>(
             Err(e) => {
                 // Log individual entry errors but continue processing others
                 debug!("Error reading directory entry in {:?}: {}", dir_path, e);
-                return Err(ShareError::DirectoryReadError(format!(
-                    "Failed to read directory entry: {e}",
-                )));
+                return Err(e);
             }
         };
         let name = entry.name;
@@ -177,16 +142,24 @@ async fn read_directory_entries<V: Vfs>(
 
         entries.push(DirEntry {
             name,
-            is_dir,
+            kind: if is_dir {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
             size: entry.metadata.len,
-            modified: entry.metadata.modified,
+            modified: entry
+                .metadata
+                .modified
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
         });
     }
 
     // Sort: directories first, then by name (using unstable_sort for better performance)
-    entries.sort_unstable_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
+    entries.sort_unstable_by(|a, b| match (a.kind, b.kind) {
+        (EntryKind::Directory, EntryKind::File) => std::cmp::Ordering::Less,
+        (EntryKind::File, EntryKind::Directory) => std::cmp::Ordering::Greater,
         _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
     });
 
@@ -198,117 +171,64 @@ mod tests {
     use super::*;
     use crate::test_utils::ShareConfigBuilder;
     use crate::vfs::backend::LocalFs;
-    use axum::body::to_bytes;
 
-    async fn body_text(resp: Response) -> String {
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
+    async fn names(dir: &Path, cfg: &ShareConfig) -> Vec<String> {
+        list_directory(dir, cfg, dir, &LocalFs::new())
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
     }
 
     #[tokio::test]
-    async fn test_serve_directory_basic() {
+    async fn test_list_directory_basic() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
         std::fs::write(dir.path().join("beta.txt"), "b").unwrap();
         let cfg = ShareConfigBuilder::new(dir.path()).build();
-        let vfs = LocalFs::new();
-        let resp = serve_directory_listing(
-            "share",
-            "",
-            dir.path(),
-            &cfg,
-            cache_dir.path(),
-            dir.path(),
-            &vfs,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_text(resp).await;
-        assert!(body.contains("alpha.txt"), "expected alpha.txt in listing");
-        assert!(body.contains("beta.txt"), "expected beta.txt in listing");
+        assert_eq!(names(dir.path(), &cfg).await, ["alpha.txt", "beta.txt"]);
     }
 
     #[tokio::test]
-    async fn test_serve_directory_hide_dot_files() {
+    async fn test_list_directory_hide_dot_files() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".hidden"), "secret").unwrap();
         std::fs::write(dir.path().join("visible.txt"), "public").unwrap();
         let cfg = ShareConfigBuilder::new(dir.path())
             .hide_dot_files(true)
             .build();
-        let vfs = LocalFs::new();
-        let resp = serve_directory_listing(
-            "share",
-            "",
-            dir.path(),
-            &cfg,
-            cache_dir.path(),
-            dir.path(),
-            &vfs,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_text(resp).await;
-        assert!(!body.contains(".hidden"), ".hidden should be absent");
-        assert!(body.contains("visible.txt"), "visible.txt should appear");
+        assert_eq!(names(dir.path(), &cfg).await, ["visible.txt"]);
     }
 
     #[tokio::test]
-    async fn test_serve_directory_exclude_pattern() {
+    async fn test_list_directory_exclude_pattern() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("keep.txt"), "a").unwrap();
         std::fs::write(dir.path().join("remove.tmp"), "b").unwrap();
         let cfg = ShareConfigBuilder::new(dir.path())
             .with_exclude_patterns(vec!["*.tmp"])
             .build();
-        let vfs = LocalFs::new();
-        let resp = serve_directory_listing(
-            "share",
-            "",
-            dir.path(),
-            &cfg,
-            cache_dir.path(),
-            dir.path(),
-            &vfs,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_text(resp).await;
-        assert!(body.contains("keep.txt"), "keep.txt should appear");
-        assert!(
-            !body.contains("remove.tmp"),
-            "remove.tmp should be excluded"
-        );
+        assert_eq!(names(dir.path(), &cfg).await, ["keep.txt"]);
     }
 
     #[tokio::test]
-    async fn test_serve_directory_sort_dirs_before_files() {
+    async fn test_list_directory_dirs_before_files() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("zzz_file.txt"), "f").unwrap();
         std::fs::create_dir(dir.path().join("aaa_subdir")).unwrap();
+        std::fs::create_dir(dir.path().join("zzz_subdir")).unwrap();
         let cfg = ShareConfigBuilder::new(dir.path()).build();
-        let vfs = LocalFs::new();
-        let resp = serve_directory_listing(
-            "share",
-            "",
-            dir.path(),
-            &cfg,
-            cache_dir.path(),
-            dir.path(),
-            &vfs,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_text(resp).await;
-        let dir_pos = body.find("aaa_subdir").unwrap_or(usize::MAX);
-        let file_pos = body.find("zzz_file.txt").unwrap_or(usize::MAX);
-        assert!(
-            dir_pos < file_pos,
-            "directory should appear before file in listing"
+        assert_eq!(
+            names(dir.path(), &cfg).await,
+            ["aaa_subdir", "zzz_subdir", "zzz_file.txt"]
         );
+        let listing = list_directory(dir.path(), &cfg, dir.path(), &LocalFs::new())
+            .await
+            .unwrap();
+        assert_eq!(listing.entries[0].kind, EntryKind::Directory);
+        assert_eq!(listing.entries[2].kind, EntryKind::File);
+        assert_eq!(listing.entries[2].size, 1);
     }
 }

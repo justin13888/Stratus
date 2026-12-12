@@ -3,15 +3,13 @@
 //! This module provides Prometheus metrics integration using the `metrics` crate,
 //! with instrumentation decoupled from the metrics backend.
 
-use axum::{
-    extract::{MatchedPath, Request},
-    http::StatusCode,
-    middleware::Next,
-    response::{IntoResponse, Response},
-};
+use kynos::extract::body::text_as::TextAs;
+use kynos::http::media::MediaType;
+use kynos::middleware::{Abandonment, Exchange, Observer};
+use kynos::prelude::*;
+use kynos::router::operation::Route;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
-use std::time::Instant;
 use tracing::{debug, info};
 
 /// Initialize the Prometheus metrics exporter
@@ -71,78 +69,90 @@ fn describe_metrics() {
         "File operation latency in seconds"
     );
 
-    // System metrics
-    describe_gauge!("active_connections", "Number of active client connections");
-    describe_counter!("connections_total", "Total number of connections received");
-
     debug!("Metrics descriptions registered");
 }
 
-/// Middleware to track HTTP request metrics
-///
-/// This middleware records:
-/// - Total request count by method, path, and status
-/// - Request duration by method and path
-/// - Requests in flight
-/// - Error counts by status code
-pub async fn track_metrics(request: Request, next: Next) -> Response {
-    let start = Instant::now();
-    let method = request.method().clone();
-    let path = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| request.uri().path().to_string());
+/// The Prometheus registry the `/metrics` operation renders.
+#[derive(Clone)]
+pub struct MetricsHandle(pub PrometheusHandle);
 
-    // Track requests in flight
-    gauge!("http_requests_in_flight").increment(1.0);
-
-    // Process the request
-    let response = next.run(request).await;
-
-    // Track request completion
-    gauge!("http_requests_in_flight").decrement(1.0);
-
-    let status = response.status();
-    let status_code = status.as_u16().to_string();
-    let duration = start.elapsed().as_secs_f64();
-
-    // Record metrics with labels
-    counter!(
-        "http_requests_total",
-        "method" => method.to_string(),
-        "path" => path.clone(),
-        "status" => status_code.clone(),
-    )
-    .increment(1);
-
-    histogram!(
-        "http_request_duration_seconds",
-        "method" => method.to_string(),
-        "path" => path.clone(),
-    )
-    .record(duration);
-
-    // Track errors separately
-    if status.is_client_error() || status.is_server_error() {
-        counter!(
-            "http_request_errors_total",
-            "method" => method.to_string(),
-            "path" => path,
-            "status" => status_code,
-        )
-        .increment(1);
+impl MetricsHandle {
+    /// A handle on a recorder that is not installed: it renders only what is
+    /// recorded through it, which is nothing. For tests, which cannot install
+    /// the process-wide recorder more than once.
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        Self(PrometheusBuilder::new().build_recorder().handle())
     }
-
-    response
 }
 
-/// Handler for the /metrics endpoint
+/// The Prometheus text exposition format, version 0.0.4.
+pub struct PrometheusText;
+
+impl MediaType for PrometheusText {
+    const MEDIA_TYPE: &'static str = "text/plain; version=0.0.4";
+}
+
+/// Reports the server's metrics in the Prometheus text exposition format.
+#[kynos::get("/metrics")]
+pub async fn render_metrics(Inject(handle): Inject<MetricsHandle>) -> TextAs<PrometheusText> {
+    TextAs::new(handle.0.render())
+}
+
+/// Records request counts, latencies, errors and requests in flight.
 ///
-/// Returns the current metrics in Prometheus exposition format
-pub async fn metrics_handler(handle: axum::extract::State<PrometheusHandle>) -> impl IntoResponse {
-    let metrics = handle.render();
-    (StatusCode::OK, metrics)
+/// An observer, so it changes no response and the API document is unaffected.
+/// Each request is labelled with the path template that answered it, never
+/// the path that was sent, so a client cannot grow the label set.
+pub struct RequestMetrics;
+
+/// The label a request is counted under.
+fn route_label(route: Option<Route<'_>>) -> String {
+    route.map_or_else(|| "unmatched".to_string(), |r| r.path().to_string())
+}
+
+impl<C> Observer<C> for RequestMetrics {
+    fn on_request(&self, _request: &kynos::http::Request, _route: Option<Route<'_>>, _context: &C) {
+        gauge!("http_requests_in_flight").increment(1.0);
+    }
+
+    fn on_response(&self, exchange: &Exchange<'_>, _context: &C) {
+        gauge!("http_requests_in_flight").decrement(1.0);
+
+        let method = exchange.method.to_string();
+        let path = route_label(exchange.route);
+        let status = exchange.response.status();
+        let status_code = status.as_u16().to_string();
+
+        counter!(
+            "http_requests_total",
+            "method" => method.clone(),
+            "path" => path.clone(),
+            "status" => status_code.clone(),
+        )
+        .increment(1);
+
+        histogram!(
+            "http_request_duration_seconds",
+            "method" => method.clone(),
+            "path" => path.clone(),
+        )
+        .record(exchange.elapsed.as_secs_f64());
+
+        if status.is_client_error() || status.is_server_error() {
+            counter!(
+                "http_request_errors_total",
+                "method" => method,
+                "path" => path,
+                "status" => status_code,
+            )
+            .increment(1);
+        }
+    }
+
+    fn on_abandoned(&self, _abandonment: &Abandonment<'_>, _context: &C) {
+        gauge!("http_requests_in_flight").decrement(1.0);
+    }
 }
 
 /// Record a share-specific metric
@@ -182,25 +192,6 @@ pub fn record_file_operation(operation: &str, duration: std::time::Duration) {
         "operation" => operation.to_string(),
     )
     .record(duration.as_secs_f64());
-}
-
-/// Increment the active connections gauge
-///
-/// Note: This is part of the metrics API but currently not used in the application.
-/// Reserved for future connection tracking implementation.
-#[allow(dead_code)]
-pub fn increment_connections() {
-    gauge!("active_connections").increment(1.0);
-    counter!("connections_total").increment(1);
-}
-
-/// Decrement the active connections gauge
-///
-/// Note: This is part of the metrics API but currently not used in the application.
-/// Reserved for future connection tracking implementation.
-#[allow(dead_code)]
-pub fn decrement_connections() {
-    gauge!("active_connections").decrement(1.0);
 }
 
 #[cfg(test)]

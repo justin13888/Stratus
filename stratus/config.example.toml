@@ -16,32 +16,38 @@ port = 8443
 # Server name/identifier ✅ (used in Server response header)
 server_name = "Stratus"
 
-# Working directory for the server (optional) ✅ (used for cache and server-generated files)
+# Working directory for the server (optional) ✅ (used for server-generated files)
 # Does NOT change the process's working directory - only used as base path for server data
 # Defaults to current directory if not specified
 # workdir = "/var/lib/stratus"
 
 [tls]
-# Path to TLS certificate file ✅
+# Stratus serves HTTP/2 over TLS only: there is no HTTP/1.1 and no plaintext listener.
+# Both files are watched: when either changes, new connections get the new certificate
+# and requests in flight finish on the old one. A file that fails to load is ignored and
+# the running certificate is kept.
+
+# Path to the PEM certificate chain ✅
 cert_file = "cert.pem"
 
-# Path to TLS private key file ✅
+# Path to the PEM private key ✅
 key_file = "key.pem"
 
-# Minimum TLS version ("1.2" or "1.3") ⚠️ (loaded but not enforced - axum-server limitation)
-min_version = "1.3"
+[http2]
+# Initial connection-level flow-control window (bytes) ✅
+# initial_connection_window_size = 4194304
 
-# Enable OCSP stapling ❌ (loaded but not implemented)
-ocsp_stapling = true
+# Initial stream-level flow-control window (bytes) ✅
+# initial_stream_window_size = 2097152
 
-# Client certificate authentication mode: "none", "optional", "required" ⚠️ (loaded but not enforced at TLS layer - use auth_method = "mutual_tls" to enable mTLS auth)
-client_cert_mode = "none"
+# Maximum concurrent streams per connection ✅
+# max_concurrent_streams = 128
 
-# Path to client CA certificate file (for client cert verification) ⚠️ (loaded but not enforced at TLS layer)
-# client_ca_file = "client_ca.pem"
+# Interval between HTTP/2 PING frames (seconds, 0 = off) ✅
+# keepalive_interval = 60
 
-# Note: HTTP/2 configuration has been removed as axum-server doesn't expose these settings
-# The library uses sensible defaults for HTTP/2
+# Time to wait for a PING acknowledgement before closing (seconds) ✅
+# keepalive_timeout = 20
 
 [logging]
 # Log level: "trace", "debug", "info", "warn", "error" ✅
@@ -51,38 +57,22 @@ level = "info"
 # Enables daily rotating file logs when specified
 # file = "/var/log/stratus/server.log"
 
-# Enable per-request access logging (method, URI, status, duration, client IP) ✅
+# Enable per-request access logging (method, route, status, duration) ✅
 # access_log = true
 
-[metrics]
-# Enable Prometheus metrics collection ✅
-enabled = true
-
-# Metrics endpoint path ✅ (default: "/metrics")
-endpoint = "/metrics"
-
-# Optional: Run metrics on a separate HTTP server (no TLS) ✅
-# If you specify a different bind_address or port (or both), metrics will be served on a separate server.
-# - If only bind_address is specified, the main server's port will be used
-# - If only port is specified, the main server's bind_address will be used
-# - If both are the same as the main server, metrics will be served on the main server
-# This is useful for isolating metrics traffic and simplifying Prometheus configuration
-# bind_address = "127.0.0.1"   # Defaults to main server's bind_address if not specified
-# port = 9090                  # Defaults to main server's port if not specified
+# Prometheus metrics are always served at /metrics on the main HTTP/2 + TLS listener.
 
 [network]
-# Maximum number of concurrent requests ✅ (enforced via tower ConcurrencyLimitLayer)
-# Note: This limits concurrent requests, not TCP connections. In HTTP/2, a single connection
-# can multiplex many requests, so this is generally more useful than limiting raw connections.
+# Maximum number of open connections ✅
 # max_connections = 10000
 
-# Connection timeout (seconds) ✅ (used for graceful shutdown timeout)
+# How long shutdown, or a certificate reload, lets requests in flight finish (seconds) ✅
 # connection_timeout = 60
 
-# Request timeout (seconds) ✅ (enforced on all requests)
+# Request timeout (seconds) ✅ (answered with 408)
 # request_timeout = 30
 
-# Maximum request body size (bytes) ✅ (enforced via tower-http RequestBodyLimitLayer)
+# Maximum upload body size (bytes) ✅ (answered with 413)
 # Default: 100MB
 # max_request_size = 104857600
 
@@ -99,36 +89,28 @@ endpoint = "/metrics"
 # listen_backlog = 1024
 
 [security]
-# Enable authentication ✅
-auth_required = true
+# There is no sign-in yet: every request is anonymous, so only guest_ok shares
+# are readable and nothing is writable. OpenID Connect sign-in is planned.
 
-# Authentication method: "basic", "mutual_tls" ✅ (basic auth and mTLS both implemented)
-auth_method = "basic"
+# Strict-Transport-Security max-age (seconds) ✅
+# hsts_max_age = 63072000
 
-# Path to user database file (format depends on auth_method) ✅ (TOML format for basic auth)
-# For basic auth, use a TOML file with [users.<username>] sections
-# See users.example.toml for format
-user_db_file = "users.toml"
+# Add includeSubDomains to Strict-Transport-Security ✅
+# hsts_include_subdomains = true
 
-# Enable CORS ✅
-# cors_enabled = false
-
-# CORS allowed origins (empty = all origins) ⚠️ (loaded but specific origins not implemented, uses permissive)
-# cors_allowed_origins = []
-
-# Enable rate limiting ✅ (per-IP token bucket via governor)
+# Enable rate limiting ✅ (per client address, answered with 429)
 # rate_limiting_enabled = false
 
-# Rate limit: requests per minute per IP ✅
+# Rate limit: requests per minute per client ✅
 # rate_limit = 60
 
-# Enable compression ✅
-# compression_enabled = true
+# Requests a client may make beyond the rate before being refused ✅
+# rate_limit_burst = 10
 
-# Compression algorithms: "gzip", "zstd", "br" ✅ (all three algorithms individually configurable)
-# compression_algorithms = ["gzip", "zstd"]
+# Take the client address from X-Forwarded-For, as appended by one trusted proxy ✅
+# trust_proxy_headers = false
 
-# Minimum size for compression (bytes) ✅ (responses smaller than this are not compressed)
+# Minimum response size to compress with gzip, br, or zstd (bytes) ✅
 # compression_min_size = 1024
 
 # Directory Shares Configuration
@@ -139,9 +121,9 @@ user_db_file = "users.toml"
 description = "Test share for development"
 path = "./test"                             # ✅ Path validated on startup
 enabled = true                              # ✅ Disabled shares are filtered out
-browseable = true                           # ❌ Not yet wired (directory listing always shown)
+browseable = true                           # ✅ Listing refused when false
 read_only = false                           # ✅ Enforced on upload and delete operations
-guest_ok = true                             # ✅ Unauthenticated users get read-only access
+guest_ok = true                             # ✅ Anonymous callers get read-only access
 
 # [shares.public]
 # # Human-readable description
@@ -185,8 +167,8 @@ guest_ok = true                             # ✅ Unauthenticated users get read
 # # List of users/groups explicitly DENIED access (takes precedence over all other lists)
 # deny_list = []
 
-# # Allow guest/anonymous access (unauthenticated users get read-only access)
-# # Write operations always require authentication
+# # Allow anonymous access (anonymous callers get read-only access)
+# # Write operations always require a signed-in user
 # guest_ok = false
 
 # # Maximum number of concurrent connections to this share (optional)

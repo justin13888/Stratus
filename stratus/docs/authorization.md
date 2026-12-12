@@ -172,12 +172,12 @@ The authorization logic is implemented in `src/shares/authz.rs` with the followi
 - `check_permission(user, share_config, required_permission)` - Main authorization check
 - `is_in_list(username, groups, list)` - Helper to check if user/group is in an ACL
 
-Authorization checks are performed in `src/shares/mod.rs` at the `serve_share` handler level, before any file operations are performed.
+Authorization checks are performed in `src/shares/mod.rs` by every share operation, before any file operations are performed.
 
 ## Security Considerations
 
 1. **Deny list has highest priority** - Use it to quickly revoke access
-2. **Authentication vs Authorization** - `auth_required` in `[security]` enables authentication; share ACLs control authorization
+2. **No sign-in yet** - Until OpenID Connect sign-in lands ([#5](https://github.com/justin13888/Stratus/issues/5)) every request is anonymous: only `guest_ok` shares are readable, and the user and group lists admit nobody
 3. **Path traversal protection** - Authorization happens after path validation to prevent bypasses
 4. **Guest access is read-only** - Guest users can never write, regardless of ACLs
 5. **Empty lists = authenticated access** - Be careful with empty ACLs on sensitive shares

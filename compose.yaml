@@ -15,7 +15,6 @@ services:
       # Mount your config file to customize the server port
       # The port in config.toml should match the PORT env variable
       - ./stratus/config.toml:/app/config.toml:ro
-      - ./stratus/users.toml:/app/users.toml:ro
       - ./stratus/cert.pem:/app/cert.pem:ro
       - ./stratus/key.pem:/app/key.pem:ro
       - ./stratus/test:/app/test:ro
