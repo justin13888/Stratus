@@ -1,0 +1,26 @@
+# The Gateway's connection to the pod is TLS, verified against the
+# namespace's private CA under the Service's DNS name.
+#
+# Gateway API reads the CA from a ConfigMap, while cert-manager keeps it in
+# the stratus-ca Secret. Publish it once the CA is issued (it lasts ten years),
+# with the command in the README's Kubernetes section.
+#
+# Stratus speaks HTTP/2 only, so the Gateway must offer h2 by ALPN on this
+# connection. Gateway API leaves the upstream protocol over TLS to the
+# implementation: check that yours negotiates h2 here.
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: stratus
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: stratus
+      sectionName: https
+  validation:
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: stratus-backend-ca
+    hostname: stratus.NAMESPACE.svc

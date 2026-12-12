@@ -1,0 +1,85 @@
+# An example deployment. Copy this directory, set the namespace here and the
+# values in params.yaml, and replace the server config with your own volumes,
+# shares and identity provider:
+#
+#   configMapGenerator:
+#     - name: stratus-config
+#       behavior: replace
+#       files:
+#         - config.toml
+#
+# Each [volumes.<name>] needs a PVC and a mount at its path: patch the
+# StatefulSet's volumes and volumeMounts to match.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: stratus
+
+resources:
+  - namespace.yaml
+  - ../../base
+  - params.yaml
+
+# Fill the base's placeholders: the Gateway and hostname from stratus-params,
+# and the Service's DNS name (stratus.NAMESPACE.svc) from the namespace above.
+# They run here, not in the base, because only here is the namespace set.
+replacements:
+  - source:
+      kind: ConfigMap
+      name: stratus-params
+      fieldPath: data.gateway-name
+    targets:
+      - select:
+          kind: HTTPRoute
+          name: stratus
+        fieldPaths:
+          - spec.parentRefs.0.name
+  - source:
+      kind: ConfigMap
+      name: stratus-params
+      fieldPath: data.gateway-namespace
+    targets:
+      - select:
+          kind: HTTPRoute
+          name: stratus
+        fieldPaths:
+          - spec.parentRefs.0.namespace
+  - source:
+      kind: ConfigMap
+      name: stratus-params
+      fieldPath: data.hostname
+    targets:
+      - select:
+          kind: HTTPRoute
+          name: stratus
+        fieldPaths:
+          - spec.hostnames.0
+  - source:
+      kind: Service
+      name: stratus
+      fieldPath: metadata.namespace
+    targets:
+      - select:
+          kind: Certificate
+          name: stratus-tls
+        fieldPaths:
+          - spec.dnsNames.*
+        options:
+          delimiter: "."
+          index: 1
+      - select:
+          kind: BackendTLSPolicy
+          name: stratus
+        fieldPaths:
+          - spec.validation.hostname
+        options:
+          delimiter: "."
+          index: 1
+      - select:
+          kind: ServiceMonitor
+          name: stratus
+        fieldPaths:
+          - spec.endpoints.0.tlsConfig.serverName
+        options:
+          delimiter: "."
+          index: 1

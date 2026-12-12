@@ -5,6 +5,8 @@
 [tools]
 hk = "2.16.0"
 pkl = "0.33.1"
+kustomize = "5.8.3"
+kubeconform = "0.8.0"
 
 [env]
 # Let the installed git hooks find hk and pkl through mise.
@@ -29,3 +31,15 @@ run = "cargo clippy --all-targets -- -D warnings"
 [tasks.test]
 description = "Run all tests"
 run = "cargo test --all"
+
+[tasks.k8s-check]
+description = "Render the Kubernetes manifests and validate them against their schemas"
+# The CRD schemas (cert-manager, Gateway API, Prometheus Operator) come from the
+# datreeio CRDs catalog. `raw` keeps mise's templating off kubeconform's.
+run = """
+{% raw %}set -o pipefail
+kustomize build deploy/k8s/overlays/example \
+  | kubeconform -strict -summary \
+    -schema-location default \
+    -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'{% endraw %}
+"""

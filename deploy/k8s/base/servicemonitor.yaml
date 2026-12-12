@@ -1,0 +1,25 @@
+# Prometheus scrapes /metrics over HTTP/2 + TLS, verifying the pod's
+# certificate against the namespace's CA (cert-manager writes ca.crt into the
+# serving certificate's Secret).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: stratus
+  labels:
+    app.kubernetes.io/name: stratus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: stratus
+  endpoints:
+    - port: https
+      path: /metrics
+      scheme: https
+      enableHttp2: true
+      interval: 30s
+      tlsConfig:
+        serverName: stratus.NAMESPACE.svc
+        ca:
+          secret:
+            name: stratus-tls
+            key: ca.crt

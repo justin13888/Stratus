@@ -1,0 +1,89 @@
+# Collects the database snapshot. The server itself replaces
+# snapshots/stratus.db on the state PVC every hour with a consistent copy
+# (VACUUM INTO, written aside and renamed into place); this job copies it to
+# the backups PVC under a dated name and keeps the newest KEEP copies. The
+# database holds what is kept nowhere else (identity, grants, trash records),
+# so these copies are its only backup: replicate the backups PVC off the node.
+#
+# The state PVC is ReadWriteOnce, so the job runs on the server's node, next
+# to the pod that has it mounted, and mounts it read-only.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: stratus-db-snapshot
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: stratus-db-snapshot
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: stratus
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: snapshot
+              image: docker.io/library/busybox:1.37
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: KEEP
+                  value: "14"
+              command:
+                - /bin/sh
+                - -euc
+                - |
+                  src=/var/lib/stratus/snapshots/stratus.db
+                  if [ "$(head -c 15 "$src")" != "SQLite format 3" ]; then
+                    echo "no SQLite snapshot at $src" >&2
+                    exit 1
+                  fi
+                  name="stratus-$(date -u +%Y%m%dT%H%M%SZ).db"
+                  cp "$src" "/backups/.$name.partial"
+                  sync
+                  mv "/backups/.$name.partial" "/backups/$name"
+                  ls -1 /backups/stratus-*.db | sort -r | tail -n "+$((KEEP + 1))" | xargs -r rm -f
+                  echo "snapshot copied to /backups/$name"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 16Mi
+                limits:
+                  memory: 64Mi
+              volumeMounts:
+                - name: state
+                  mountPath: /var/lib/stratus
+                  readOnly: true
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: state
+              persistentVolumeClaim:
+                claimName: stratus-state
+                readOnly: true
+            - name: backups
+              persistentVolumeClaim:
+                claimName: stratus-backups

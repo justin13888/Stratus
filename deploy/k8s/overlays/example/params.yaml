@@ -1,0 +1,13 @@
+# The deployment's parameters, read by components/params and never applied.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: stratus-params
+  annotations:
+    config.kubernetes.io/local-config: "true"
+data:
+  # The Gateway the HTTPRoute attaches to
+  gateway-name: gateway
+  gateway-namespace: gateway-system
+  # The public hostname clients reach Stratus at
+  hostname: stratus.example.com

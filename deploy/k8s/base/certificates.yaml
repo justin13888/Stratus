@@ -1,0 +1,62 @@
+# The pod's serving certificate, from a CA private to this namespace.
+#
+# The Gateway re-encrypts to the pod and checks its certificate against that
+# CA (backendtlspolicy.yaml); nothing outside the cluster ever sees it. The
+# chain: a self-signed Issuer signs the CA, the CA Issuer signs the serving
+# certificate, and cert-manager renews the serving certificate on its own.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: stratus-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: stratus-ca
+spec:
+  isCA: true
+  commonName: stratus-backend-ca
+  secretName: stratus-ca
+  duration: 87600h # 10 years: the Gateway's trust bundle holds it
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: stratus-selfsigned
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: stratus-ca
+spec:
+  ca:
+    secretName: stratus-ca
+---
+# Mounted at /etc/stratus/tls; the server reloads it when cert-manager renews
+# it. The DNS names are the Service's, with the namespace set by kustomize.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: stratus-tls
+spec:
+  secretName: stratus-tls
+  duration: 2160h # 90 days
+  renewBefore: 720h # 30 days
+  dnsNames:
+    - stratus.NAMESPACE.svc
+    - stratus.NAMESPACE.svc.cluster.local
+  usages:
+    - digital signature
+    - server auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: stratus-ca
