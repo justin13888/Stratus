@@ -398,10 +398,22 @@ impl Share {
             let Some((original, trash_name)) = found else {
                 return Err(TrashError::NoSuchItem.into());
             };
-            if trash.stat(&trash_name).is_err() {
-                // Gone from the trash folder: the record names nothing.
-                tx.execute("DELETE FROM trash WHERE id = ?1", [item])?;
-                return Err(TrashError::NoSuchItem.into());
+            match trash.stat(&trash_name) {
+                Ok(_) => {}
+                Err(e) if crate::vfs::beneath::is_gone(&e) => {
+                    // Gone from the trash folder: the record names nothing.
+                    tx.execute("DELETE FROM trash WHERE id = ?1", [item])?;
+                    return Err(TrashError::NoSuchItem.into());
+                }
+                Err(e) => {
+                    // Kept, record and files, so a purge can still remove
+                    // them once the trash folder can be read again.
+                    error!(
+                        "Failed to reach trash item {} of share '{}': {}",
+                        item, self.name, e
+                    );
+                    return Err(ShareError::Internal.into());
+                }
             }
             let original: Vec<Vec<u8>> =
                 original.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
@@ -904,6 +916,64 @@ mod tests {
         assert!(dir.path().join("f.txt").is_file());
         assert!(!dir.path().join(".stratus").exists(), "nothing was adopted");
         server.client.assert_conformance();
+    }
+
+    #[tokio::test]
+    async fn test_restore_forgets_an_item_only_once_its_files_are_gone() {
+        let volume = tempfile::tempdir().unwrap();
+        let share = adopted_share_at(volume.path());
+        std::fs::write(share.path.join("kept.txt"), "k").unwrap();
+        std::fs::write(share.path.join("gone.txt"), "g").unwrap();
+        let server = server(share, &[("alice", Access::Write)]);
+        let alice = &server.tokens["alice"];
+        let root = server.root(alice).await;
+        let kept = server.lookup(alice, &root, "kept.txt").await;
+        let gone = server.lookup(alice, &root, "gone.txt").await;
+        let kept: Item = server.delete(alice, &kept).await.json();
+        let gone: Item = server.delete(alice, &gone).await.json();
+
+        // A trash folder entry that cannot be reached for any reason but its
+        // absence (here ENAMETOOLONG) keeps its record.
+        let unreachable = vec![b'x'; 300];
+        server
+            .store
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE trash SET trash_name = ?2 WHERE id = ?1",
+                    params![i64::try_from(kept.id).unwrap(), unreachable],
+                )
+            })
+            .unwrap();
+        server
+            .restore(alice, kept.id, json!({}))
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+
+        // One whose files are gone is forgotten.
+        let gone_name = server
+            .store
+            .transaction(|tx| {
+                tx.query_row(
+                    "SELECT trash_name FROM trash WHERE id = ?1",
+                    [i64::try_from(gone.id).unwrap()],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+            })
+            .unwrap();
+        std::fs::remove_file(
+            volume
+                .path()
+                .join(".stratus/trash")
+                .join(String::from_utf8(gone_name).unwrap()),
+        )
+        .unwrap();
+        server
+            .restore(alice, gone.id, json!({}))
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+
+        let left: Vec<Item> = server.list(alice, "").await.json_at("/items");
+        assert_eq!(left.iter().map(|i| i.id).collect::<Vec<_>>(), [kept.id]);
     }
 
     #[tokio::test]
