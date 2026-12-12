@@ -103,7 +103,7 @@ pub async fn list_share_root(
     Path(root): Path<ShareRoot>,
 ) -> Result<Json<Listing>, ShareError> {
     let result = list(&state, &identity, &root.share, "").await;
-    crate::metrics::record_share_request(&root.share, 0, result.is_ok());
+    record_share_request(&state, &root.share, 0, result.is_ok());
     result.map(Json)
 }
 
@@ -115,7 +115,7 @@ pub async fn list_share_directory(
     Path(entry): Path<SharedPath>,
 ) -> Result<Json<Listing>, ShareError> {
     let result = list(&state, &identity, &entry.share, &entry.path).await;
-    crate::metrics::record_share_request(&entry.share, 0, result.is_ok());
+    record_share_request(&state, &entry.share, 0, result.is_ok());
     result.map(Json)
 }
 
@@ -137,7 +137,7 @@ pub async fn get_entry(
         Ok((len, _)) => *len,
         Err(_) => 0,
     };
-    crate::metrics::record_share_request(&entry.share, bytes_served, result.is_ok());
+    record_share_request(&state, &entry.share, bytes_served, result.is_ok());
     result.map(|(_, delivery)| delivery)
 }
 
@@ -153,7 +153,7 @@ pub async fn put_entry(
 ) -> Result<Uploaded, UploadError> {
     let body = body.into_inner();
     let result = upload(&state, &identity, &entry.share, &entry.path, &body).await;
-    crate::metrics::record_share_request(&entry.share, body.len() as u64, result.is_ok());
+    record_share_request(&state, &entry.share, body.len() as u64, result.is_ok());
     result
 }
 
@@ -165,8 +165,32 @@ pub async fn delete_entry(
     Path(entry): Path<SharedPath>,
 ) -> Result<NoContent, ShareError> {
     let result = delete(&state, &identity, &entry.share, &entry.path).await;
-    crate::metrics::record_share_request(&entry.share, 0, result.is_ok());
+    record_share_request(&state, &entry.share, 0, result.is_ok());
     result.map(|()| NoContent)
+}
+
+/// The share label a request is counted under: the configured name it
+/// addressed, or none where it addressed no configured share.
+///
+/// Share names come from the URL, and any caller may send one, so labelling
+/// an unknown name would let a client grow the label set without bound.
+fn share_label<'a, V: Vfs>(state: &'a ShareState<V>, share_name: &str) -> Option<&'a str> {
+    state
+        .shares
+        .get_key_value(share_name)
+        .map(|(name, _)| name.as_str())
+}
+
+/// Count a request against the share it addressed, if that share is configured.
+fn record_share_request<V: Vfs>(
+    state: &ShareState<V>,
+    share_name: &str,
+    bytes_served: u64,
+    success: bool,
+) {
+    if let Some(label) = share_label(state, share_name) {
+        crate::metrics::record_share_request(label, bytes_served, success);
+    }
 }
 
 /// Look up an enabled share and check the caller holds `permission` on it.
@@ -651,6 +675,37 @@ mod tests {
             .await
             .assert_status(StatusCode::NOT_FOUND);
         client.assert_conformance();
+    }
+
+    /// Only a configured share's name is ever a metric label: a request for
+    /// an unknown share records nothing, so a client cannot grow the label set.
+    #[test]
+    fn test_share_metrics_label_only_configured_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let client = anonymous(one_share(
+                    "known",
+                    ShareConfigBuilder::new(dir.path()).guest_ok(true).build(),
+                ));
+                for uri in [
+                    "/shares/known/listing",
+                    "/shares/unknown-a/listing",
+                    "/shares/unknown-b/entries/f.txt",
+                ] {
+                    client.get(uri).send().await;
+                }
+            });
+        });
+        let rendered = handle.render();
+        assert!(rendered.contains("share=\"known\""), "{rendered}");
+        assert!(!rendered.contains("unknown"), "{rendered}");
     }
 
     #[tokio::test]

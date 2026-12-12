@@ -156,6 +156,9 @@ impl<C> Observer<C> for RequestMetrics {
 }
 
 /// Record a share-specific metric
+///
+/// `share_name` becomes a label, so it must be a configured share's name,
+/// never one taken unchecked from a request.
 pub fn record_share_request(share_name: &str, bytes_served: u64, success: bool) {
     counter!(
         "share_requests_total",
