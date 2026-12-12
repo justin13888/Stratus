@@ -569,7 +569,11 @@ fn default_auto_generate_cn() -> String {
 }
 
 fn default_auto_generate_san() -> Vec<String> {
-    vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()]
+    vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ]
 }
 
 fn default_auto_generate_validity_days() -> u32 {

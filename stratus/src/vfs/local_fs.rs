@@ -84,7 +84,9 @@ impl Vfs for LocalFs {
     type File = LocalFile;
 
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf, VfsError> {
-        fs::canonicalize(path).await.map_err(|e| map_io_err(e, path))
+        fs::canonicalize(path)
+            .await
+            .map_err(|e| map_io_err(e, path))
     }
 
     async fn metadata(&self, path: &Path) -> Result<VfsMetadata, VfsError> {
@@ -180,9 +182,7 @@ impl Vfs for LocalFs {
     }
 
     async fn remove_file(&self, path: &Path) -> Result<(), VfsError> {
-        fs::remove_file(path)
-            .await
-            .map_err(|e| map_io_err(e, path))
+        fs::remove_file(path).await.map_err(|e| map_io_err(e, path))
     }
 
     async fn remove_dir_all(&self, path: &Path) -> Result<(), VfsError> {
@@ -274,5 +274,65 @@ mod tests {
             .await
             .unwrap();
         assert!(!is_valid, "Path traversal using .. should be rejected");
+    }
+
+    mod path_properties {
+        use proptest::prelude::*;
+        use tokio::io::AsyncReadExt;
+
+        use super::*;
+        use crate::path_props::{Fixture, OUTSIDE_CONTENT, decoded_path, segments, uri_spelling};
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            /// A path `validate_path_within_base` accepts canonicalizes inside
+            /// the share, and opening it never reads the file outside, however
+            /// it spells dot segments, symlinks, NUL, or long names. A name
+            /// holding NUL or longer than NAME_MAX is never accepted.
+            #[test]
+            fn accepted_paths_resolve_and_read_inside_the_share(
+                segs in segments(),
+                spelling in uri_spelling(),
+            ) {
+                let fx = Fixture::new();
+                let path = fx.share.join(decoded_path(&segs, &spelling));
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let vfs = LocalFs::new();
+                    let base = vfs.canonicalize(&fx.share).await.unwrap();
+                    let accepted = matches!(
+                        vfs.validate_path_within_base(&path, &base).await,
+                        Ok(true)
+                    );
+                    if !accepted {
+                        return Ok(());
+                    }
+                    prop_assert!(
+                        !segs.iter().any(|s| s.contains('\0') || s.len() > 255),
+                        "accepted an invalid name in {:?}", path
+                    );
+                    let resolved = vfs.canonicalize(&path).await.unwrap();
+                    prop_assert!(resolved.starts_with(&base), "{:?} resolved to {:?}", path, resolved);
+                    if let Ok(mut file) = vfs.open(&path).await {
+                        let mut buf = Vec::new();
+                        if file.read_to_end(&mut buf).await.is_ok() {
+                            prop_assert!(
+                                !String::from_utf8_lossy(&buf).contains(OUTSIDE_CONTENT),
+                                "read outside content through {:?}", path
+                            );
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
     }
 }

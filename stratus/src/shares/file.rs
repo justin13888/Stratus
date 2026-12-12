@@ -226,7 +226,10 @@ mod tests {
         let resp = serve_file(&path, &cfg, HeaderMap::new(), &vfs).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let ct = resp.headers()[header::CONTENT_TYPE].to_str().unwrap();
-        assert!(ct.contains("octet-stream"), "expected octet-stream, got {ct}");
+        assert!(
+            ct.contains("octet-stream"),
+            "expected octet-stream, got {ct}"
+        );
     }
 
     #[tokio::test]
