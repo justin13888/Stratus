@@ -554,6 +554,17 @@ pub mod tests {
         pub id_token: MakeIdToken,
         /// Whether the token endpoint refuses refresh tokens.
         pub refuse_refresh: bool,
+        /// Whether the token endpoint issues a refresh token.
+        pub issue_refresh_token: bool,
+        /// Whether the token endpoint fails as a provider that is down does,
+        /// with a 503 and no OAuth error.
+        pub token_endpoint_down: bool,
+        /// The client secret the token endpoint requires, by
+        /// `client_secret_basic` or `client_secret_post`. Without one the
+        /// client is public and names itself by `client_id` in the form.
+        pub client_secret: Option<String>,
+        /// The discovery document's `token_endpoint_auth_methods_supported`.
+        pub auth_methods: Option<Vec<String>>,
         /// Claims userinfo answers with.
         pub userinfo: Value,
     }
@@ -565,6 +576,8 @@ pub mod tests {
         /// authorization request that issued it.
         pub codes: HashMap<String, (String, String, String)>,
         pub token_requests: Vec<HashMap<String, String>>,
+        /// The `Authorization` header of each token request, in order.
+        pub token_authorizations: Vec<Option<String>>,
         pub jwks_fetches: usize,
     }
 
@@ -613,6 +626,10 @@ pub mod tests {
                     }
                 }),
                 refuse_refresh: false,
+                issue_refresh_token: true,
+                token_endpoint_down: false,
+                client_secret: None,
+                auth_methods: None,
                 userinfo: json!({"sub": "subject-1", "preferred_username": "alice", "groups": ["staff"]}),
             }));
             let state = Arc::new(Mutex::new(IdpState::default()));
@@ -723,7 +740,19 @@ pub mod tests {
             break (head, buffer[end + 4..end + 4 + length].to_vec());
         };
         let path = head.split(' ').nth(1).unwrap_or("").to_string();
-        let (status, response) = respond(&path, &body, &issuer, &behaviour, &state);
+        let authorization = head.lines().find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().to_string())
+        });
+        let (status, response) = respond(
+            &path,
+            authorization.as_deref(),
+            &body,
+            &issuer,
+            &behaviour,
+            &state,
+        );
         let reply = format!(
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
             response.len()
@@ -732,26 +761,73 @@ pub mod tests {
         let _ = stream.shutdown().await;
     }
 
+    /// Whether a token request authenticates as the client `behaviour`
+    /// expects: by `client_secret_basic` or `client_secret_post` when it has
+    /// a secret, by `client_id` in the form when it is public.
+    fn client_authenticated(
+        authorization: Option<&str>,
+        form: &HashMap<String, String>,
+        behaviour: &Behaviour,
+    ) -> bool {
+        let field = |name: &str| form.get(name).map(String::as_str);
+        let Some(secret) = &behaviour.client_secret else {
+            return authorization.is_none() && field("client_id") == Some(CLIENT_ID);
+        };
+        match authorization {
+            // RFC 6749 section 2.3.1: each part is form-encoded, then the
+            // pair is base64-encoded.
+            Some(header) => {
+                use base64::Engine as _;
+                let Some(encoded) = header.strip_prefix("Basic ") else {
+                    return false;
+                };
+                let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+                    return false;
+                };
+                let decoded = String::from_utf8_lossy(&decoded).to_string();
+                let Some((id, given)) = decoded.split_once(':') else {
+                    return false;
+                };
+                let decode = |part: &str| -> String {
+                    url::form_urlencoded::parse(format!("x={part}").as_bytes())
+                        .next()
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default()
+                };
+                field("client_secret").is_none()
+                    && decode(id) == CLIENT_ID
+                    && decode(given) == *secret
+            }
+            None => {
+                field("client_id") == Some(CLIENT_ID)
+                    && field("client_secret") == Some(secret.as_str())
+            }
+        }
+    }
+
     fn respond(
         path: &str,
+        authorization: Option<&str>,
         body: &[u8],
         issuer: &str,
         behaviour: &Mutex<Behaviour>,
         state: &Mutex<IdpState>,
     ) -> (&'static str, String) {
         match path {
-            "/.well-known/openid-configuration" => (
-                "200 OK",
-                json!({
+            "/.well-known/openid-configuration" => {
+                let mut discovery = json!({
                     "issuer": issuer,
                     "authorization_endpoint": format!("{issuer}/authorize"),
                     "token_endpoint": format!("{issuer}/token"),
                     "jwks_uri": format!("{issuer}/jwks"),
                     "userinfo_endpoint": format!("{issuer}/userinfo"),
                     "code_challenge_methods_supported": ["S256"],
-                })
-                .to_string(),
-            ),
+                });
+                if let Some(methods) = &behaviour.lock().unwrap().auth_methods {
+                    discovery["token_endpoint_auth_methods_supported"] = json!(methods);
+                }
+                ("200 OK", discovery.to_string())
+            }
             "/jwks" => {
                 state.lock().unwrap().jwks_fetches += 1;
                 let keys: Vec<Value> = behaviour
@@ -769,7 +845,18 @@ pub mod tests {
                     url::form_urlencoded::parse(body).into_owned().collect();
                 let mut idp = state.lock().unwrap();
                 idp.token_requests.push(form.clone());
+                idp.token_authorizations
+                    .push(authorization.map(str::to_string));
                 let behaviour = behaviour.lock().unwrap();
+                if behaviour.token_endpoint_down {
+                    return ("503 Service Unavailable", "{}".to_string());
+                }
+                if !client_authenticated(authorization, &form, &behaviour) {
+                    return (
+                        "401 Unauthorized",
+                        json!({"error": "invalid_client"}).to_string(),
+                    );
+                }
                 let invalid_grant = (
                     "400 Bad Request",
                     json!({"error": "invalid_grant"}).to_string(),
@@ -784,7 +871,6 @@ pub mod tests {
                         let verifier = form.get("code_verifier").cloned().unwrap_or_default();
                         if session::pkce_challenge(&verifier) != challenge
                             || form.get("redirect_uri") != Some(&redirect)
-                            || form.get("client_id").map(String::as_str) != Some(CLIENT_ID)
                         {
                             return invalid_grant;
                         }
@@ -801,14 +887,13 @@ pub mod tests {
                         _ => t,
                     }
                 });
-                (
-                    "200 OK",
-                    json!({
-                        "access_token": "idp-access", "token_type": "Bearer",
-                        "id_token": id_token, "refresh_token": "idp-refresh-2",
-                    })
-                    .to_string(),
-                )
+                let mut response = json!({
+                    "access_token": "idp-access", "token_type": "Bearer", "id_token": id_token,
+                });
+                if behaviour.issue_refresh_token {
+                    response["refresh_token"] = "idp-refresh-2".into();
+                }
+                ("200 OK", response.to_string())
             }
             _ => ("404 Not Found", "{}".to_string()),
         }
@@ -1117,6 +1202,69 @@ pub mod tests {
             oidc.complete(&state, "forged-code", session::hash(DEVICE), now())
                 .await,
             Err(OidcError::Rejected(_))
+        ));
+    }
+
+    /// A confidential client sends its secret by `client_secret_basic`, each
+    /// part form-encoded, unless the provider lists only
+    /// `client_secret_post`; the code redemption and the refresh both carry
+    /// it, and a wrong secret is refused.
+    #[tokio::test]
+    async fn test_a_confidential_client_sends_its_secret_as_the_provider_takes_it() {
+        const SECRET: &str = "s3cret: with+symbols";
+        let dir = tempfile::tempdir().unwrap();
+        let secret_file = dir.path().join("client_secret");
+        std::fs::write(&secret_file, format!("{SECRET}\n")).unwrap();
+
+        let idp = FakeIdp::start().await;
+        idp.behaviour.lock().unwrap().client_secret = Some(SECRET.to_string());
+        let mut config = idp.config();
+        config.client_secret_file = Some(secret_file.clone());
+
+        // No methods listed: client_secret_basic, which RFC 8414 defaults to.
+        let oidc = Oidc::new(&config).unwrap();
+        let confirmed = sign_in(&oidc, &idp).await.unwrap();
+        oidc.reconfirm(
+            confirmed.refresh_token.as_deref().unwrap(),
+            &idp.issuer,
+            "subject-1",
+        )
+        .await
+        .unwrap();
+        {
+            let state = idp.state.lock().unwrap();
+            assert_eq!(state.token_authorizations.len(), 2);
+            for (form, authorization) in
+                state.token_requests.iter().zip(&state.token_authorizations)
+            {
+                use base64::Engine as _;
+                let expected = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{CLIENT_ID}:s3cret%3A+with%2Bsymbols"));
+                assert_eq!(
+                    authorization.as_deref(),
+                    Some(&*format!("Basic {expected}"))
+                );
+                assert!(!form.contains_key("client_secret"));
+            }
+        }
+
+        // Only client_secret_post listed: the secret goes in the form.
+        idp.behaviour.lock().unwrap().auth_methods = Some(vec!["client_secret_post".into()]);
+        let oidc = Oidc::new(&config).unwrap();
+        sign_in(&oidc, &idp).await.unwrap();
+        {
+            let state = idp.state.lock().unwrap();
+            let form = state.token_requests.last().unwrap();
+            assert_eq!(form["client_id"], CLIENT_ID);
+            assert_eq!(form["client_secret"], SECRET);
+            assert_eq!(state.token_authorizations.last().unwrap(), &None);
+        }
+
+        // The provider refuses a wrong secret.
+        idp.behaviour.lock().unwrap().client_secret = Some("another".to_string());
+        assert!(matches!(
+            sign_in(&oidc, &idp).await,
+            Err(OidcError::Rejected(reason)) if reason.contains("invalid_client")
         ));
     }
 

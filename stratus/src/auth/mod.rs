@@ -923,6 +923,89 @@ mod tests {
             .assert_status(StatusCode::BAD_REQUEST);
     }
 
+    /// Without a provider refresh token the user cannot be confirmed again,
+    /// so the session ends once confirmation is due: that bounds how long a
+    /// removed group keeps its access.
+    #[tokio::test]
+    async fn test_a_session_without_a_provider_refresh_token_ends_when_confirmation_is_due() {
+        let (idp, clock, client) = fixture().await;
+        idp.behaviour.lock().unwrap().issue_refresh_token = false;
+        let stale = sign_in(&client, &idp).await;
+        clock.advance(3_600);
+        let fresh = sign_in(&client, &idp).await;
+        let fresh_access = fresh["access_token"].as_str().unwrap();
+
+        let refused = client
+            .post("/auth/refresh")
+            .json(&json!({"refresh_token": stale["refresh_token"], "device_secret": DEVICE}))
+            .send()
+            .await;
+        refused.assert_status(StatusCode::BAD_REQUEST);
+        assert_eq!(refused.json_at::<String>("/title"), "Session ended");
+        // The provider was not asked: there was nothing to ask it with.
+        let refresh_grants = idp
+            .state
+            .lock()
+            .unwrap()
+            .token_requests
+            .iter()
+            .filter(|r| r["grant_type"] == "refresh_token")
+            .count();
+        assert_eq!(refresh_grants, 0);
+        // The stale session is gone; the fresh one is all that is left.
+        let listed = client
+            .get("/auth/sessions")
+            .bearer(fresh_access)
+            .send()
+            .await;
+        listed.assert_status(StatusCode::OK);
+        let ids: Vec<i64> = listed
+            .json_at::<Vec<serde_json::Value>>("/sessions")
+            .iter()
+            .map(|s| s["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [fresh["session_id"].as_i64().unwrap()]);
+        client
+            .post("/auth/refresh")
+            .json(&json!({"refresh_token": stale["refresh_token"], "device_secret": DEVICE}))
+            .send()
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        client.assert_conformance();
+    }
+
+    /// A provider that cannot be reached when confirmation is due is not a
+    /// reason to sign the user out: the refresh answers 502, the session and
+    /// its refresh token stay, and a later refresh succeeds.
+    #[tokio::test]
+    async fn test_an_unreachable_provider_keeps_the_session_when_confirmation_is_due() {
+        let (idp, clock, client) = fixture().await;
+        let tokens = sign_in(&client, &idp).await;
+        idp.behaviour.lock().unwrap().token_endpoint_down = true;
+        clock.advance(3_600);
+        let refresh = || {
+            client
+                .post("/auth/refresh")
+                .json(&json!({"refresh_token": tokens["refresh_token"], "device_secret": DEVICE}))
+                .send()
+        };
+        let unavailable = refresh().await;
+        unavailable.assert_status(StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            unavailable.json_at::<String>("/title"),
+            "Identity provider unavailable"
+        );
+
+        idp.behaviour.lock().unwrap().token_endpoint_down = false;
+        let refreshed = refresh().await;
+        refreshed.assert_status(StatusCode::OK);
+        assert_eq!(
+            refreshed.json_at::<i64>("/session_id"),
+            tokens["session_id"].as_i64().unwrap()
+        );
+        client.assert_conformance();
+    }
+
     #[tokio::test]
     async fn test_refresh_with_another_device_secret_ends_the_session() {
         let (idp, _clock, client) = fixture().await;
