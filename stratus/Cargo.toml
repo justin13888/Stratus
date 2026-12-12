@@ -76,6 +76,8 @@ kynos = { git = "https://github.com/getkono/kynos", rev = "c719ba51fc4a242ed96fd
 ] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 rcgen = "0.14"
+# The generated client, driven against a running server by the tests.
+stratus-client = { path = "../stratus-client" }
 tempfile = "3.14"
 tokio = { version = "1.48.0", features = ["test-util"] }
 tokio-rustls = "0.26"

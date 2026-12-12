@@ -1049,6 +1049,97 @@ mod tests {
             .unwrap();
     }
 
+    /// The generated client lists and reads a share from a running server,
+    /// over HTTP/2 and TLS, using nothing but the API document's operations,
+    /// and gets a retired ID back as the typed stale-ID problem.
+    #[tokio::test]
+    async fn test_generated_client_lists_and_reads_a_share() {
+        use stratus_client::{ListChildrenParams, ReadContentResponse};
+
+        let share = tempfile::tempdir().unwrap();
+        std::fs::create_dir(share.path().join("docs")).unwrap();
+        std::fs::write(share.path().join("docs/guide.md"), "the guide").unwrap();
+        std::fs::write(share.path().join("docs/notes.txt"), "notes").unwrap();
+        std::fs::write(share.path().join("readme.md"), "hello").unwrap();
+        let served =
+            Served::start_with(HashMap::from([("s".to_string(), share_at(share.path()))])).await;
+
+        let certificate = std::fs::read(served.dir.path().join("cert.pem")).unwrap();
+        let http = reqwest::Client::builder()
+            .tls_certs_only([reqwest::Certificate::from_pem(&certificate).unwrap()])
+            .build()
+            .unwrap();
+        let client = stratus_client::Client::with_client(
+            http,
+            &format!("https://localhost:{}", served.addr.port()),
+        )
+        .unwrap()
+        .with_access_token(stratus_client::SecretString::from(served.token.clone()));
+
+        let root = client.get_root("s").await.unwrap().into_inner();
+        let listing = client
+            .list_children("s", root.id.clone(), None)
+            .await
+            .unwrap()
+            .into_inner();
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["docs", "readme.md"]);
+
+        // Read a file the listing gave the ID of.
+        let readme = &listing.entries[1];
+        match client
+            .read_content("s", readme.id.clone(), None)
+            .await
+            .unwrap()
+            .into_inner()
+        {
+            ReadContentResponse::Status200(body) => assert_eq!(&body[..], b"hello"),
+            other => panic!("expected the whole file, got {other:?}"),
+        }
+
+        // Look a directory up by name and page through it.
+        let docs = client
+            .lookup_child("s", root.id.clone(), "docs")
+            .await
+            .unwrap()
+            .into_inner();
+        let mut names = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = client
+                .list_children(
+                    "s",
+                    docs.id.clone(),
+                    ListChildrenParams {
+                        cursor: cursor.clone(),
+                        limit: Some(1),
+                    },
+                )
+                .await
+                .unwrap()
+                .into_inner();
+            names.extend(page.entries.into_iter().map(|e| e.name));
+            cursor = page.next_cursor.into_option();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(names, ["guide.md", "notes.txt"]);
+
+        // A gone entry's ID is answered with the stale-ID problem.
+        std::fs::remove_file(share.path().join("readme.md")).unwrap();
+        let error = client.get_node("s", readme.id.clone()).await.unwrap_err();
+        let stratus_client::Error::Api(answer) = &error else {
+            panic!("expected the stale-ID problem, got {error:?}");
+        };
+        let stratus_client::GetNodeError::Status410(stale) = answer.inner() else {
+            panic!("expected the stale-ID problem, got {error:?}");
+        };
+        assert!(stale.epoch > readme.epoch, "the epoch did not move");
+
+        served.stop().await;
+    }
+
     #[tokio::test]
     async fn test_keeps_the_certificate_when_the_new_one_is_invalid() {
         let served = Served::start().await;
