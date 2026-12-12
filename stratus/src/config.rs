@@ -188,9 +188,13 @@ pub struct NetworkConfig {
     #[serde(default = "default_request_timeout")]
     pub request_timeout: u64,
 
-    /// Largest upload body accepted (bytes). This is the only upload size
-    /// cap: shares carry no limit of their own. An upload is held in memory
-    /// while it is received.
+    /// Largest range one write may carry (bytes). Larger files are written
+    /// as several ranges. A range streams to its write journal as it
+    /// arrives, so this bounds how long one request takes, not memory.
+    ///
+    /// A range must arrive within `request_timeout`, so the two go together:
+    /// the defaults, 8 MiB in 30 seconds, need about 280 KB/s. Raise this
+    /// only with the timeout, or with links fast enough to carry it.
     #[serde(default = "default_max_request_size")]
     pub max_request_size: u64,
 
@@ -360,6 +364,18 @@ pub struct Share {
     /// Whether this is the home share, which serves each caller the home in
     /// `path` that belongs to them, and takes no grants.
     pub homes: bool,
+    /// Where the write journals of the share's files are kept: the
+    /// [`JOURNAL_FOLDER`] of its volume's [`RESERVED_FOLDER`], on the same
+    /// filesystem as the share.
+    pub journals: PathBuf,
+}
+
+/// The folder of a volume's [`RESERVED_FOLDER`] holding write journals.
+pub const JOURNAL_FOLDER: &str = "journal";
+
+/// The journal folder of the volume at `volume`.
+fn journals_of(volume: &Path) -> PathBuf {
+    volume.join(RESERVED_FOLDER).join(JOURNAL_FOLDER)
 }
 
 /// The directory beside a volume's data that holds server state (trash,
@@ -424,7 +440,7 @@ fn default_request_timeout() -> u64 {
 }
 
 fn default_max_request_size() -> u64 {
-    100 * 1024 * 1024 // 100MB
+    8 * 1024 * 1024 // 8 MiB
 }
 
 fn default_tcp_keepalive_interval() -> u64 {
@@ -766,6 +782,7 @@ impl ServerConfig {
                 Share {
                     path: volume.path.join(&share.folder),
                     homes: false,
+                    journals: journals_of(&volume.path),
                 },
             ))
         });
@@ -776,6 +793,7 @@ impl ServerConfig {
                 Share {
                     path: volume.path.join(folder),
                     homes: true,
+                    journals: journals_of(&volume.path),
                 },
             ))
         });
@@ -1012,6 +1030,10 @@ mod tests {
         assert_eq!(shares.len(), 2);
         assert_eq!(shares["photos"].path, fx.path("vol").join("photos/2024"));
         assert_eq!(shares["docs"].path, fx.path("vol").join("docs"));
+        assert_eq!(
+            shares["docs"].journals,
+            fx.path("vol").join(".stratus/journal")
+        );
     }
 
     /// Unknown keys, and the options this schema dropped, stop startup.

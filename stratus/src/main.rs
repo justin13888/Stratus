@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::{Result, eyre};
-use kynos::middleware::limits::body_size::BodySize;
 use kynos::openapi::Info;
 use kynos::prelude::*;
 use kynos::router::sealed::Sealed;
@@ -146,7 +145,12 @@ async fn health(Inject(probe): Inject<HealthProbe>) -> Health {
 ///
 /// The API document is this router's description, so everything that shapes
 /// it is fixed here or in `middleware`; configuration only tunes values.
-pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Result<Sealed<App>> {
+///
+/// No `BodySize` limit covers the write operations: one would read a chunked
+/// body whole before the handler checked who may write it. A ranged write
+/// holds its body to the range it declares as the body arrives, and the
+/// largest range is the shares' own setting (`ShareState::max_range`).
+pub fn router(middleware: &middleware::MiddlewareConfig) -> Result<Sealed<App>> {
     let stack = middleware::Stack::new(middleware)
         .map_err(|e| eyre!("Failed to build the interceptors: {e}"))?;
     let router = middleware::observe(Router::<App>::new(), middleware)
@@ -179,18 +183,14 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
             shares::nodes::leases::acquire_lease,
             shares::nodes::leases::renew_lease,
             shares::nodes::leases::release_lease,
+            shares::nodes::writes::create_child,
+            shares::nodes::writes::write_range,
+            shares::nodes::writes::get_journal,
+            shares::nodes::writes::commit_write,
             shares::list_grants,
             shares::set_grant,
             shares::revoke_grant,
-        ])
-        // The guard first, then the limit: a caller without a token is
-        // refused from the head, before the limit buffers the body.
-        .group(
-            Group::new("/")
-                .guard_first()
-                .intercept(BodySize::new(max_upload))
-                .mount(kynos::routes![shares::put_entry]),
-        );
+        ]);
     Ok(router.seal())
 }
 
@@ -363,10 +363,11 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         &logging_config,
         &server_settings.server_name,
     );
-    let app = App::new(&shares, metrics_handle, auth);
+    let mut app = App::new(&shares, metrics_handle, auth);
+    app.shares.max_range = network_config.max_request_size;
     // Held while the server runs: the change feeds stop when it is dropped.
     let _watching = shares::nodes::feed::watch(&app.shares);
-    let service = router(&middleware_config, network_config.max_request_size)?
+    let service = router(&middleware_config)?
         .build(app)
         .map_err(|e| eyre!("Failed to build the service: {e}"))?;
 
@@ -571,11 +572,7 @@ mod tests {
 
     /// The router the default configuration builds.
     fn default_router() -> Sealed<App> {
-        router(
-            &MiddlewareConfig::default(),
-            config::NetworkConfig::default().max_request_size,
-        )
-        .unwrap()
+        router(&MiddlewareConfig::default()).unwrap()
     }
 
     #[test]
@@ -650,7 +647,7 @@ mod tests {
             access_log_enabled: true,
         };
         let default = default_router().openapi().unwrap().to_canonical_json();
-        let tuned = router(&tuned, 1)
+        let tuned = router(&tuned)
             .unwrap()
             .openapi()
             .unwrap()
@@ -734,10 +731,7 @@ mod tests {
             rate_limit_burst: 0,
             ..MiddlewareConfig::default()
         };
-        let service = router(&cfg, 1024)
-            .unwrap()
-            .build(app(HashMap::new()))
-            .unwrap();
+        let service = router(&cfg).unwrap().build(app(HashMap::new())).unwrap();
         let client = TestClient::new(service);
         client
             .get("/health")
@@ -852,6 +846,11 @@ mod tests {
 
         /// Serve `shares`, with an administrator signed in.
         async fn start_with(shares: HashMap<String, config::Share>) -> Self {
+            Self::start_app(app(shares)).await
+        }
+
+        /// Serve `app`, with an administrator signed in.
+        async fn start_app(app: App) -> Self {
             let dir = tempfile::tempdir().unwrap();
             write_certificate(dir.path());
             let tls_config = config::TlsConfig {
@@ -865,7 +864,6 @@ mod tests {
                 &config::NetworkConfig::default(),
             )
             .unwrap();
-            let app = app(shares);
             // An administrator, who may use every share without a grant.
             let token = app.auth.sign_in_as("alice", &["admins"]);
             let service = default_router().build(app).unwrap();
@@ -1141,6 +1139,266 @@ mod tests {
         };
         assert!(stale.epoch > readme.epoch, "the epoch did not move");
 
+        served.stop().await;
+    }
+
+    /// What the ranged-write test sends: any body, boxed.
+    type Sent = http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>;
+
+    /// An HTTP/2 connection to `addr` sending [`Sent`] bodies, and the task
+    /// driving it, which drops the connection when aborted.
+    async fn h2_connect(
+        addr: SocketAddr,
+    ) -> (
+        hyper::client::conn::http2::SendRequest<Sent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let stream = handshake(addr, &[b"h2"]).await.unwrap();
+        let (sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (sender, task)
+    }
+
+    /// Send `method uri` with `body`, as the signed-in administrator of
+    /// `served`, and read the answer as JSON where it is any.
+    async fn send(
+        sender: &mut hyper::client::conn::http2::SendRequest<Sent>,
+        served: &Served,
+        (method, uri): (&str, String),
+        content_type: &str,
+        body: Sent,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = hyper::Request::builder()
+            .method(method)
+            .uri(format!("https://localhost:{}{uri}", served.addr.port()))
+            .header("authorization", format!("Bearer {}", served.token))
+            .header("content-type", content_type)
+            .body(body)
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    fn json_body(value: serde_json::Value) -> Sent {
+        http_body_util::Full::new(bytes::Bytes::from(value.to_string())).boxed()
+    }
+
+    /// The byte at `position` of the file the ranged-write test writes.
+    fn pattern(position: u64) -> u8 {
+        (position % 251) as u8
+    }
+
+    /// `length` bytes of the pattern from `offset`, as frames of a MiB made
+    /// only as they are sent.
+    fn pattern_frames(
+        offset: u64,
+        length: u64,
+    ) -> impl futures::Stream<
+        Item = Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+    > + Send
+    + Sync
+    + 'static {
+        const FRAME: u64 = 1024 * 1024;
+        futures::stream::iter((0..length.div_ceil(FRAME)).map(move |i| {
+            let start = offset + i * FRAME;
+            let end = (start + FRAME).min(offset + length);
+            Ok(hyper::body::Frame::data(
+                (start..end).map(pattern).collect::<bytes::Bytes>(),
+            ))
+        }))
+    }
+
+    /// A file several times the largest range is written in ranges over
+    /// HTTP/2 and TLS; the connection drops halfway through one, and the
+    /// client resumes on a new connection from the ranges the server
+    /// acknowledged, then commits. No range is ever held whole: the client
+    /// makes each frame as it is sent, and the server journals each as it
+    /// arrives.
+    #[tokio::test]
+    async fn test_a_large_write_resumes_after_a_disconnect() {
+        const RANGE: u64 = 8 * 1024 * 1024;
+        const SIZE: u64 = 5 * RANGE;
+        let share = tempfile::tempdir().unwrap();
+        let mut app = app(HashMap::from([("s".to_string(), share_at(share.path()))]));
+        app.shares.max_range = RANGE;
+        let served = Served::start_app(app).await;
+        let (mut h2, connection) = h2_connect(served.addr).await;
+
+        let empty = || http_body_util::Empty::new().boxed();
+        let (status, root) = send(
+            &mut h2,
+            &served,
+            ("GET", "/shares/s/root".into()),
+            "application/json",
+            empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, file) = send(
+            &mut h2,
+            &served,
+            (
+                "POST",
+                format!("/shares/s/nodes/{}/children", root["id"].as_str().unwrap()),
+            ),
+            "application/json",
+            json_body(serde_json::json!({ "name": "big.bin", "kind": "file" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (id, base) = (
+            file["id"].as_str().unwrap().to_string(),
+            file["version"].as_str().unwrap().to_string(),
+        );
+        let (status, lease) = send(
+            &mut h2,
+            &served,
+            ("POST", format!("/shares/s/nodes/{id}/leases")),
+            "application/json",
+            json_body(serde_json::json!({ "mode": "exclusive" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let held = format!(
+            "lease={}&fencing_token={}",
+            lease["id"].as_str().unwrap(),
+            lease["fencing_token"]
+        );
+        let range_uri = |offset: u64, length: u64| {
+            format!(
+                "/shares/s/nodes/{id}/content?{held}&base_version={base}\
+                 &offset={offset}&length={length}"
+            )
+        };
+        let journal_uri = format!("/shares/s/nodes/{id}/journal?{held}");
+        let octets = "application/octet-stream";
+
+        for i in 0..2 {
+            let body = http_body_util::StreamBody::new(pattern_frames(i * RANGE, RANGE)).boxed();
+            let (status, _) = send(
+                &mut h2,
+                &served,
+                ("PUT", range_uri(i * RANGE, RANGE)),
+                octets,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        // Half of the third range is sent, and then the connection drops.
+        let (frames, rest) = futures::channel::mpsc::unbounded();
+        for frame in futures::executor::block_on_stream(pattern_frames(2 * RANGE, RANGE / 2)) {
+            frames.unbounded_send(frame).unwrap();
+        }
+        let request = hyper::Request::put(format!(
+            "https://localhost:{}{}",
+            served.addr.port(),
+            range_uri(2 * RANGE, RANGE)
+        ))
+        .header("authorization", format!("Bearer {}", served.token))
+        .header("content-type", octets)
+        .body(http_body_util::StreamBody::new(rest).boxed())
+        .unwrap();
+        let in_flight = tokio::spawn(h2.send_request(request));
+        let (mut watcher, watching) = h2_connect(served.addr).await;
+        let journal_status = |sender: &mut hyper::client::conn::http2::SendRequest<Sent>| {
+            let uri = journal_uri.clone();
+            let served = &served;
+            let mut sender = sender.clone();
+            async move { send(&mut sender, served, ("GET", uri), octets, empty()).await }
+        };
+        // The range is being written while its journal is busy.
+        let mut busy = false;
+        for _ in 0..500 {
+            if journal_status(&mut watcher).await.0 == StatusCode::CONFLICT {
+                busy = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(busy, "the third range never reached the server");
+        connection.abort();
+        drop(frames);
+        let _ = in_flight.await;
+
+        // On a new connection, the client asks what was acknowledged: the
+        // first two ranges, none of the third.
+        let mut acknowledged = serde_json::Value::Null;
+        for _ in 0..500 {
+            let (status, journal) = journal_status(&mut watcher).await;
+            if status == StatusCode::OK {
+                acknowledged = journal;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            acknowledged["ranges"],
+            serde_json::json!([{ "offset": 0, "length": 2 * RANGE }])
+        );
+        for i in 2..5 {
+            let body = http_body_util::StreamBody::new(pattern_frames(i * RANGE, RANGE)).boxed();
+            let (status, _) = send(
+                &mut watcher,
+                &served,
+                ("PUT", range_uri(i * RANGE, RANGE)),
+                octets,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, committed) = send(
+            &mut watcher,
+            &served,
+            ("POST", format!("/shares/s/nodes/{id}/commit")),
+            "application/json",
+            json_body(serde_json::json!({
+                "lease": lease["id"],
+                "fencing_token": lease["fencing_token"],
+                "base_version": base,
+                "ranges": [{ "offset": 0, "length": SIZE }],
+                "size": SIZE,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{committed}");
+        assert_eq!(committed["size"], SIZE);
+        assert_ne!(committed["version"].as_str().unwrap(), base);
+
+        let mut written =
+            std::io::BufReader::new(std::fs::File::open(share.path().join("big.bin")).unwrap());
+        let mut chunk = vec![0; 1024 * 1024];
+        let mut position = 0;
+        while position < SIZE {
+            std::io::Read::read_exact(&mut written, &mut chunk).unwrap();
+            assert!(
+                chunk
+                    .iter()
+                    .enumerate()
+                    .all(|(i, byte)| *byte == pattern(position + i as u64)),
+                "the file differs in the MiB at {position}"
+            );
+            position += chunk.len() as u64;
+        }
+        assert_eq!(
+            std::fs::metadata(share.path().join("big.bin"))
+                .unwrap()
+                .len(),
+            SIZE
+        );
+        drop(watcher);
+        watching.abort();
         served.stop().await;
     }
 

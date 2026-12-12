@@ -41,7 +41,7 @@ use crate::db::{DbError, Store};
 pub enum Access {
     /// List directories and download files
     Read,
-    /// Also upload and delete files
+    /// Also create, write and delete files
     Write,
     /// Also see and change the share's grants
     Manage,

@@ -69,8 +69,10 @@ level = "info"
 # Request timeout (seconds, answered with 408)
 # request_timeout = 30
 
-# Largest upload accepted (bytes, answered with 413). Default: 100MB
-# max_request_size = 104857600
+# Largest range one write may carry (bytes, answered with 413); larger files
+# are written as several ranges. Each range must arrive within
+# request_timeout: the defaults need about 280 KB/s. Default: 8 MiB
+# max_request_size = 8388608
 
 # Enable TCP keepalive
 # tcp_keepalive = true
