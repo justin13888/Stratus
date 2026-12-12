@@ -25,6 +25,8 @@ mod auth;
 mod config;
 mod db;
 mod errors;
+#[expect(dead_code, reason = "the lease endpoints come with the next change")]
+mod leases;
 mod logging;
 mod metrics;
 mod middleware;
