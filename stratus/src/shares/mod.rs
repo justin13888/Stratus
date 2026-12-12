@@ -18,6 +18,7 @@ use kynos::prelude::*;
 use kynos::response::range::served::{Conditions, Delivery};
 use tracing::{debug, error, info, warn};
 
+use crate::auth::user::{Home, claim_home};
 use crate::auth::{AccessToken, User};
 use crate::config::Share;
 use crate::errors::{ShareError, VfsError};
@@ -167,18 +168,22 @@ fn record_share_request<V: Vfs>(
 ///
 /// A share the caller holds no grant on answers exactly as a share that does
 /// not exist, so its name is not revealed; one they may read but not do
-/// `required` on answers 403.
-fn authorized_share<'a, V: Vfs>(
-    state: &'a ShareState<V>,
+/// `required` on answers 403. The home share answers with the caller's own
+/// home.
+async fn authorized_share<V: Vfs>(
+    state: &ShareState<V>,
     user: &User,
     share_name: &str,
     required: Access,
-) -> Result<&'a Share, ShareError> {
+) -> Result<Share, ShareError> {
     let not_found = || ShareError::NotFound(share_name.to_string());
     let Some(share) = state.shares.get(share_name) else {
         warn!("Share '{}' not found", share_name);
         return Err(not_found());
     };
+    if share.homes {
+        return own_home(state, share, user, required).await;
+    }
 
     let held = state
         .store
@@ -206,7 +211,83 @@ fn authorized_share<'a, V: Vfs>(
                 Access::Manage => "the share does not grant you manage access",
             }))
         }
-        Some(_) => Ok(share),
+        Some(_) => Ok(share.clone()),
+    }
+}
+
+/// The caller's own home in the home share `homes`, which they hold `write`
+/// on and nothing more.
+///
+/// The first time a user opens it, a home named by their username is bound
+/// to them ([`claim_home`]) and its folder is created in the homes' folder.
+/// A user whose username names no home, or another account's, is refused.
+async fn own_home<V: Vfs>(
+    state: &ShareState<V>,
+    homes: &Share,
+    user: &User,
+    required: Access,
+) -> Result<Share, ShareError> {
+    if required > Access::Write {
+        warn!(
+            "User {:?} asked for {} on the home share",
+            user.username, required
+        );
+        return Err(ShareError::Forbidden(
+            "the home share serves your own home and takes no grants",
+        ));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let home = state
+        .store
+        .transaction(|tx| claim_home(tx, user, now))
+        .map_err(|e| {
+            error!("Failed to claim the home of user {}: {}", user.id, e);
+            ShareError::Internal
+        })?;
+    let name = match home {
+        Home::Named(name) => name,
+        Home::BadUsername(invalid) => {
+            warn!(
+                "User {} has no home: username {:?} is not a file name: {}",
+                user.id, user.username, invalid
+            );
+            return Err(ShareError::Forbidden(
+                "your username cannot name a home folder",
+            ));
+        }
+        Home::Taken => {
+            warn!(
+                "User {} has no home: the home named {:?} is another account's",
+                user.id, user.username
+            );
+            return Err(ShareError::Forbidden(
+                "the home your username names belongs to another account",
+            ));
+        }
+    };
+
+    // Create only the home itself: a homes folder gone missing (an unmounted
+    // volume) is not recreated.
+    let path = canonical_root(&state.vfs, homes).await?.join(&name);
+    if let Err(e) = state.vfs.create_dir_all(&path).await {
+        error!("Failed to create the home of user {}: {}", user.id, e);
+        return Err(ShareError::Internal);
+    }
+    match state.vfs.metadata(&path).await {
+        Ok(metadata) if metadata.is_dir && !metadata.is_symlink => Ok(Share { path, homes: false }),
+        Ok(_) => {
+            error!(
+                "The home of user {} is not a directory: {:?}",
+                user.id, path
+            );
+            Err(ShareError::Internal)
+        }
+        Err(e) => {
+            error!("Failed to read the home of user {}: {}", user.id, e);
+            Err(ShareError::Internal)
+        }
     }
 }
 
@@ -279,7 +360,7 @@ async fn list<V: Vfs>(
     file_path: &str,
 ) -> Result<Listing, ShareError> {
     debug!("Listing share '{}' path '{}'", share_name, file_path);
-    let share = authorized_share(state, user, share_name, Access::Read)?;
+    let share = &authorized_share(state, user, share_name, Access::Read).await?;
 
     let start = std::time::Instant::now();
     let resolved = resolve_existing(&state.vfs, share, file_path).await?;
@@ -302,7 +383,7 @@ async fn read<V: Vfs>(
     conditions: &Conditions,
 ) -> Result<(u64, Delivery<AnyMedia>), ShareError> {
     debug!("Serving share '{}' path '{}'", share_name, file_path);
-    let share = authorized_share(state, user, share_name, Access::Read)?;
+    let share = &authorized_share(state, user, share_name, Access::Read).await?;
 
     let start = std::time::Instant::now();
     let resolved = resolve_existing(&state.vfs, share, file_path).await?;
@@ -343,7 +424,7 @@ async fn upload<V: Vfs>(
     file_path: &str,
     body: &[u8],
 ) -> Result<Uploaded, ShareError> {
-    let share = authorized_share(state, user, share_name, Access::Write)?;
+    let share = &authorized_share(state, user, share_name, Access::Write).await?;
 
     let canonical_share_path = canonical_root(&state.vfs, share).await?;
 
@@ -461,7 +542,7 @@ async fn delete<V: Vfs>(
     share_name: &str,
     file_path: &str,
 ) -> Result<(), ShareError> {
-    let share = authorized_share(state, user, share_name, Access::Write)?;
+    let share = &authorized_share(state, user, share_name, Access::Write).await?;
 
     // Only plain names may address what is deleted. A `.` or `..` segment can
     // name the share root itself, and a trailing `/` makes `metadata` follow a
@@ -756,6 +837,161 @@ mod tests {
         .await
         .expect("the server waited for the body");
         response.assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    // ---- Homes ----
+
+    /// The home share over `dir`, as a volume declaring homes there gives.
+    fn homes_at(dir: &std::path::Path) -> HashMap<String, Share> {
+        HashMap::from([(
+            crate::config::HOME_SHARE.to_string(),
+            Share {
+                path: dir.to_path_buf(),
+                homes: true,
+            },
+        )])
+    }
+
+    /// Every user reaches their own home through the home share, created
+    /// the first time they open it, with no grant; nobody, an administrator
+    /// included, reaches another's.
+    #[tokio::test]
+    async fn test_home_share_serves_each_user_their_own_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(homes_at(dir.path()));
+        let alice = server.sign_in("alice", &[]);
+        let bob = server.sign_in("bob", &[]);
+        let root = server.sign_in("root", &["admins"]);
+        let client = &server.client;
+
+        let listing = client
+            .get("/shares/home/listing")
+            .bearer(&alice)
+            .send()
+            .await;
+        listing.assert_status(StatusCode::OK);
+        assert!(listed_names(&listing).is_empty());
+        assert!(dir.path().join("alice").is_dir());
+        client
+            .put("/shares/home/entries/notes.txt")
+            .bearer(&alice)
+            .body("application/octet-stream", "mine")
+            .send()
+            .await
+            .assert_status(StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("alice/notes.txt")).unwrap(),
+            "mine"
+        );
+        let read = client
+            .get("/shares/home/entries/notes.txt")
+            .bearer(&alice)
+            .send()
+            .await;
+        read.assert_status(StatusCode::OK);
+        assert_eq!(read.text(), "mine");
+
+        for other in [&bob, &root] {
+            client
+                .get("/shares/home/entries/notes.txt")
+                .bearer(other)
+                .send()
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+            client
+                .delete("/shares/home/entries/notes.txt")
+                .bearer(other)
+                .send()
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+            client
+                .get("/shares/home/entries/..%2Falice%2Fnotes.txt")
+                .bearer(other)
+                .send()
+                .await
+                .assert_status(StatusCode::FORBIDDEN);
+        }
+        assert!(dir.path().join("alice/notes.txt").exists());
+        assert!(dir.path().join("bob").is_dir());
+        assert!(dir.path().join("root").is_dir());
+
+        // The share takes no grants, not even from an administrator.
+        for caller in [&alice, &root] {
+            client
+                .get("/shares/home/grants")
+                .bearer(caller)
+                .send()
+                .await
+                .assert_status(StatusCode::FORBIDDEN);
+        }
+        client
+            .put("/shares/home/grants")
+            .bearer(&root)
+            .json(&serde_json::json!({"target": "everyone", "access": "read"}))
+            .send()
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        client.assert_conformance();
+    }
+
+    /// A username that is not one file name gets no home, and creates
+    /// nothing.
+    #[tokio::test]
+    async fn test_home_share_refuses_usernames_that_name_no_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(homes_at(dir.path()));
+        for username in ["..", "a/b", "."] {
+            let token = server.sign_in(username, &[]);
+            server
+                .client
+                .put("/shares/home/entries/x.txt")
+                .bearer(&token)
+                .body("application/octet-stream", "x")
+                .send()
+                .await
+                .assert_status(StatusCode::FORBIDDEN);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(!dir.path().parent().unwrap().join("x.txt").exists());
+        server.client.assert_conformance();
+    }
+
+    /// A home that is not a real directory, such as a symlink planted where
+    /// it would be created, is never served or written through.
+    #[tokio::test]
+    async fn test_home_share_refuses_a_home_that_is_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("eve")).unwrap();
+        let server = Server::new(homes_at(dir.path()));
+        let eve = server.sign_in("eve", &[]);
+        server
+            .client
+            .put("/shares/home/entries/x.txt")
+            .bearer(&eve)
+            .body("application/octet-stream", "x")
+            .send()
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    /// A homes folder gone missing, as on an unmounted volume, is not
+    /// recreated.
+    #[tokio::test]
+    async fn test_home_share_does_not_recreate_a_missing_homes_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("users");
+        let server = Server::new(homes_at(&homes));
+        let alice = server.sign_in("alice", &[]);
+        server
+            .client
+            .get("/shares/home/listing")
+            .bearer(&alice)
+            .send()
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!homes.exists());
     }
 
     // ---- Grants ----

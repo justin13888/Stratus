@@ -83,6 +83,51 @@ fn set_groups(
     Ok(())
 }
 
+/// Which home a user has, as [`claim_home`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Home {
+    /// The user's home folder is named this, in the volume's homes folder.
+    Named(String),
+    /// The user has no home yet, and their username cannot name one: it is
+    /// not a single file name the name policy accepts.
+    BadUsername(crate::names::Invalid),
+    /// The user has no home yet, and the folder their username names is
+    /// another account's home.
+    Taken,
+}
+
+/// The home of `user`, claiming one named by their current username at
+/// `now` if they have none yet.
+///
+/// A home is bound to the user, keyed by issuer and subject, the first time
+/// it is claimed, and keeps that name: it stays theirs when they are renamed,
+/// and is never given to a later account taking the same username.
+pub fn claim_home(tx: &Transaction<'_>, user: &User, now: i64) -> rusqlite::Result<Home> {
+    let bound = tx
+        .query_row(
+            "SELECT name FROM homes WHERE user_id = ?1",
+            [user.id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(name) = bound {
+        return Ok(Home::Named(name));
+    }
+    if let Err(invalid) = crate::names::check(std::ffi::OsStr::new(&user.username)) {
+        return Ok(Home::BadUsername(invalid));
+    }
+    let inserted = tx.execute(
+        "INSERT INTO homes (user_id, name, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (name) DO NOTHING",
+        params![user.id, user.username, now],
+    )?;
+    Ok(if inserted == 1 {
+        Home::Named(user.username.clone())
+    } else {
+        Home::Taken
+    })
+}
+
 /// The user `user_id`, an administrator when in `admin_group`.
 pub fn load(
     tx: &Transaction<'_>,
@@ -200,6 +245,76 @@ mod tests {
             .unwrap();
         assert!(!user.admin);
         assert_eq!(user.groups, ["staff"]);
+    }
+
+    fn home_of(store: &Store, asserted: &Asserted, now: i64) -> Home {
+        store
+            .transaction(|tx| {
+                let id = record(tx, asserted, now)?;
+                let user = load(tx, id, None)?.unwrap();
+                claim_home(tx, &user, now)
+            })
+            .unwrap()
+    }
+
+    /// A home is bound to the account that first claimed it: it keeps its
+    /// name when the account is renamed, and another account taking the name
+    /// gets none.
+    #[test]
+    fn test_homes_are_bound_to_issuer_and_subject() {
+        let (_dir, store) = store();
+        let alice = asserted("s1", "alice", &[]);
+        assert_eq!(
+            home_of(&store, &alice, 10),
+            Home::Named("alice".to_string())
+        );
+        assert_eq!(
+            home_of(&store, &alice, 11),
+            Home::Named("alice".to_string())
+        );
+
+        let renamed = asserted("s1", "alicia", &[]);
+        assert_eq!(
+            home_of(&store, &renamed, 20),
+            Home::Named("alice".to_string())
+        );
+        let usurper = asserted("s2", "alice", &[]);
+        assert_eq!(home_of(&store, &usurper, 30), Home::Taken);
+        let mut other_issuer = asserted("s1", "alice", &[]);
+        other_issuer.iss = "https://elsewhere.example".to_string();
+        assert_eq!(home_of(&store, &other_issuer, 40), Home::Taken);
+
+        let bob = asserted("s3", "bob", &[]);
+        assert_eq!(home_of(&store, &bob, 50), Home::Named("bob".to_string()));
+    }
+
+    /// A username that is not one file name names no home, and claims
+    /// nothing.
+    #[test]
+    fn test_usernames_the_name_policy_refuses_get_no_home() {
+        let (_dir, store) = store();
+        for (sub, username, invalid) in [
+            ("s1", "", crate::names::Invalid::Empty),
+            ("s2", ".", crate::names::Invalid::Dot),
+            ("s3", "..", crate::names::Invalid::DotDot),
+            ("s4", "a/b", crate::names::Invalid::Slash),
+            ("s5", "a\0b", crate::names::Invalid::Nul),
+        ] {
+            assert_eq!(
+                home_of(&store, &asserted(sub, username, &[]), 10),
+                Home::BadUsername(invalid),
+                "{username:?}"
+            );
+        }
+        let long = "a".repeat(crate::names::NAME_MAX + 1);
+        assert_eq!(
+            home_of(&store, &asserted("s6", &long, &[]), 10),
+            Home::BadUsername(crate::names::Invalid::TooLong)
+        );
+        let count: i64 = store
+            .transaction(|tx| tx.query_row("SELECT count(*) FROM homes", [], |row| row.get(0)))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

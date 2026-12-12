@@ -3,6 +3,10 @@
 //!
 //! Every function runs inside a transaction the caller holds, so a read of
 //! the filesystem and the index change it implies commit together.
+//!
+//! A share is named by its index key: a configured share's name, or for
+//! the home share `home/` and one user's home, which is its own tree
+//! (`super::index_key`).
 
 use std::fmt;
 use std::str::FromStr;

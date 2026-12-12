@@ -120,6 +120,16 @@ pub enum ConfigError {
     #[error("Shares '{first}' and '{second}' overlap: one is inside the other")]
     OverlappingShares { first: String, second: String },
 
+    #[error("Share name '{0}' is reserved for each user's home")]
+    ReservedShareName(String),
+
+    #[error("Volume '{volume}' has an invalid homes template {template:?}: {reason}")]
+    BadHomes {
+        volume: String,
+        template: String,
+        reason: &'static str,
+    },
+
     #[error("Share '{share}' has unsupported option enabled: {reason}")]
     UnsupportedShareOption { share: String, reason: &'static str },
 

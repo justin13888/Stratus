@@ -1,4 +1,4 @@
--- Version 4: the node index, which gives every file and directory a client
+-- Version 5: the node index, which gives every file and directory a client
 -- has reached an opaque ID (#19).
 --
 -- This amends version 1's "no copy of the tree": the index holds each indexed
@@ -8,6 +8,9 @@
 -- (with every row under it) once the filesystem no longer holds it, so a lost
 -- index costs clients their IDs and nothing else: they re-resolve from the
 -- share's root.
+
+-- `share` is the share's index key: its configured name, or for the home
+-- share `home/` and the home's name, since each home is its own tree.
 
 -- One indexed entry. `id` is 16 random bytes. A share's root has no parent and
 -- an empty name; every other entry's name is one component, the bytes the

@@ -173,6 +173,17 @@ client_id = "stratus"
 # Where the volume is mounted on the server
 path = "./test"
 
+# Give every user a home on this volume, at this folder ending in
+# "/{username}". Each signed-in user reaches their own home, and nobody else's,
+# through the share named "home": its folder is created the first time they
+# open it, and needs no grant. A home belongs to the account (issuer and
+# subject) that first claimed it: it stays theirs if they are renamed, and a
+# later account taking the same username gets none. A username that is not
+# one valid file name gets no home. The folder before "/{username}" must exist,
+# and may hold no share. At most one volume declares homes, and while one does,
+# no share may be named "home".
+# homes = "users/{username}"
+
 [shares.files]
 # The volume the share lives on
 volume = "local"

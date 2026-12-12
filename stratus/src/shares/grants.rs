@@ -128,7 +128,7 @@ pub async fn list_grants(
     Inject(state): Inject<LocalShares>,
     Path(root): Path<ShareRoot>,
 ) -> Result<Json<Grants>, ShareError> {
-    authorized_share(&state, &caller.user, &root.share, Access::Manage)?;
+    authorized_share(&state, &caller.user, &root.share, Access::Manage).await?;
     let grants = state
         .store
         .transaction(|tx| authz::list(tx, &root.share))
@@ -151,7 +151,7 @@ pub async fn set_grant(
     Path(root): Path<ShareRoot>,
     Json(request): Json<GrantRequest>,
 ) -> Result<GrantSet, ShareError> {
-    authorized_share(&state, &caller.user, &root.share, Access::Manage)?;
+    authorized_share(&state, &caller.user, &root.share, Access::Manage).await?;
     let target = TargetName::parse(&request.target)?;
     let actor = actor(&caller.user);
     let now = auth.now();
@@ -176,7 +176,7 @@ pub async fn revoke_grant(
     Inject(auth): Inject<AuthService>,
     Path(path): Path<GrantPath>,
 ) -> Result<NoContent, ShareError> {
-    authorized_share(&state, &caller.user, &path.share, Access::Manage)?;
+    authorized_share(&state, &caller.user, &path.share, Access::Manage).await?;
     let actor = actor(&caller.user);
     let now = auth.now();
     authz::change_grants(&state.store, |tx, audit| {
@@ -260,8 +260,14 @@ pub fn run_cli(
             target,
             access,
         } => {
-            if !shares.contains_key(share) {
-                return Err(eyre!("no share named `{share}` is configured"));
+            match shares.get(share) {
+                None => return Err(eyre!("no share named `{share}` is configured")),
+                Some(found) if found.homes => {
+                    return Err(eyre!(
+                        "the `{share}` share serves each user their own home and takes no grants"
+                    ));
+                }
+                Some(_) => {}
             }
             let target = TargetName::parse(target).map_err(refused)?;
             let (grant, before) = authz::change_grants(&store, |tx, audit| {
@@ -309,6 +315,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::config::HOME_SHARE;
     use crate::middleware::MiddlewareConfig;
     use crate::test_utils::share_at;
 
@@ -608,5 +615,43 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert!(changes.iter().all(|c| c.actor == "cli (uid 1000)"));
         assert!(changes.iter().all(|c| c.changed_at == 7));
+    }
+
+    /// The home share takes no grants, but a share merely named `home`,
+    /// configured where no volume declares homes, takes them as any other.
+    #[test]
+    fn test_cli_refuses_grants_only_on_the_home_share() {
+        let workdir = tempfile::tempdir().unwrap();
+        let set = |shares: &HashMap<String, Share>| {
+            run_cli(
+                &GrantsCommand::Set {
+                    share: HOME_SHARE.to_string(),
+                    target: "everyone".to_string(),
+                    access: Access::Read,
+                },
+                shares,
+                workdir.path(),
+                1000,
+                7,
+            )
+        };
+
+        let homes = Share {
+            path: workdir.path().to_path_buf(),
+            homes: true,
+        };
+        assert!(set(&HashMap::from([(HOME_SHARE.to_string(), homes)])).is_err());
+        let store = Store::open(&workdir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            store
+                .transaction(|tx| authz::list(tx, HOME_SHARE))
+                .unwrap()
+                .is_empty()
+        );
+
+        let plain = share_at(workdir.path());
+        set(&HashMap::from([(HOME_SHARE.to_string(), plain)])).unwrap();
+        let grants = store.transaction(|tx| authz::list(tx, HOME_SHARE)).unwrap();
+        assert_eq!(grants.len(), 1);
     }
 }

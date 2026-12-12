@@ -159,9 +159,9 @@ pub async fn get_root(
     Path(root): Path<ShareRoot>,
 ) -> Result<Json<Node>, NodeError> {
     let result = async {
-        let share = Share::authorize(&state, &caller.user, &root.share)?;
+        let share = Share::authorize(&state, &caller.user, &root.share).await?;
         blocking(move || {
-            let id = share.store.transaction(|tx| index::root(tx, &share.name))?;
+            let id = share.store.transaction(|tx| index::root(tx, &share.key))?;
             share.describe(id, &[])
         })
         .await
@@ -179,7 +179,7 @@ pub async fn get_node(
     Path(node): Path<NodePath>,
 ) -> Result<Json<Node>, NodeError> {
     let result = async {
-        let share = Share::authorize(&state, &caller.user, &node.share)?;
+        let share = Share::authorize(&state, &caller.user, &node.share).await?;
         let id = parse_id(&node.id)?;
         blocking(move || {
             let names = share.names(id)?;
@@ -201,7 +201,7 @@ pub async fn list_children(
     Query(page): Query<Page>,
 ) -> Result<Json<Children>, NodeError> {
     let result = async {
-        let share = Share::authorize(&state, &caller.user, &node.share)?;
+        let share = Share::authorize(&state, &caller.user, &node.share).await?;
         let id = parse_id(&node.id)?;
         blocking(move || share.children(id, page.cursor.as_deref(), page.limit)).await
     }
@@ -221,7 +221,7 @@ pub async fn lookup_child(
     Path(child): Path<ChildPath>,
 ) -> Result<Json<Node>, NodeError> {
     let result = async {
-        let share = Share::authorize(&state, &caller.user, &child.share)?;
+        let share = Share::authorize(&state, &caller.user, &child.share).await?;
         let id = parse_id(&child.id)?;
         crate::names::check(OsStr::new(&child.name))
             .map_err(|invalid| ShareError::BadPath(invalid.reason()))?;
@@ -246,7 +246,7 @@ pub async fn read_content(
     conditions: Conditions,
 ) -> Result<Delivery<AnyMedia>, NodeError> {
     let result = async {
-        let share = Share::authorize(&state, &caller.user, &node.share)?;
+        let share = Share::authorize(&state, &caller.user, &node.share).await?;
         let id = parse_id(&node.id)?;
         let (file, meta, name) = blocking(move || share.open_file(id)).await?;
         let modified = meta
@@ -290,17 +290,45 @@ async fn blocking<T: Send + 'static>(
 
 /// A share the caller may read, with what a node operation needs of it.
 struct Share {
+    /// The share's configured name.
     name: String,
+    /// What the node index keys this share's entries by ([`index_key`]).
+    key: String,
     path: PathBuf,
     store: Arc<Store>,
 }
 
+/// What the node index keys the entries of the share `name`, served from
+/// `path`, by: its name, or for the home share, `home/` and the caller's
+/// home, so no two homes share a root, an ID or an epoch.
+///
+/// No configured share's name holds a `/`, so no key of a home is a share's.
+pub(crate) fn index_key(state: &LocalShares, name: &str, path: &std::path::Path) -> String {
+    match state.shares.get(name) {
+        Some(share) if share.homes => {
+            // A home is named by its file name, which the name policy
+            // accepted and the homes table holds as text.
+            home_key(
+                name,
+                &path.file_name().unwrap_or_default().to_string_lossy(),
+            )
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// The index key of the home `home` in the home share `name`.
+fn home_key(name: &str, home: &str) -> String {
+    format!("{name}/{home}")
+}
+
 impl Share {
-    fn authorize(state: &LocalShares, user: &User, name: &str) -> Result<Self, ShareError> {
-        let share = authorized_share(state, user, name, Access::Read)?;
+    async fn authorize(state: &LocalShares, user: &User, name: &str) -> Result<Self, ShareError> {
+        let share = authorized_share(state, user, name, Access::Read).await?;
         Ok(Self {
             name: name.to_string(),
-            path: share.path.clone(),
+            key: index_key(state, name, &share.path),
+            path: share.path,
             store: state.store.clone(),
         })
     }
@@ -318,9 +346,9 @@ impl Share {
     /// The names leading to `id` from the root, or the stale-ID error.
     fn names(&self, id: NodeId) -> Result<Vec<Vec<u8>>, NodeError> {
         let found = self.store.transaction(|tx| {
-            Ok(match index::path(tx, &self.name, id)? {
+            Ok(match index::path(tx, &self.key, id)? {
                 Some(names) => Ok(names),
-                None => Err(index::epoch(tx, &self.name)?),
+                None => Err(index::epoch(tx, &self.key)?),
             })
         });
         found
@@ -332,8 +360,8 @@ impl Share {
     /// with the stale-ID error.
     fn retire(&self, id: NodeId) -> NodeError {
         let retired = self.store.transaction(|tx| {
-            index::retire(tx, &self.name, id)?;
-            index::epoch(tx, &self.name)
+            index::retire(tx, &self.key, id)?;
+            index::epoch(tx, &self.key)
         });
         match retired {
             Ok(epoch) => NodeError::Stale { epoch },
@@ -358,7 +386,7 @@ impl Share {
     fn epoch(&self) -> Result<u64, NodeError> {
         Ok(self
             .store
-            .transaction(|tx| index::epoch(tx, &self.name))
+            .transaction(|tx| index::epoch(tx, &self.key))
             .map_err(ShareError::from)?)
     }
 
@@ -416,8 +444,8 @@ impl Share {
         let (ids, epoch) = self
             .store
             .transaction(|tx| {
-                let ids = index::sync_children(tx, &self.name, id, &served)?;
-                Ok((ids, index::epoch(tx, &self.name)?))
+                let ids = index::sync_children(tx, &self.key, id, &served)?;
+                Ok((ids, index::epoch(tx, &self.key)?))
             })
             .map_err(ShareError::from)?;
 
@@ -462,7 +490,7 @@ impl Share {
             self.store
                 .transaction(|tx| {
                     if let Some(gone) = index::find_child(tx, id, name)? {
-                        index::retire(tx, &self.name, gone)?;
+                        index::retire(tx, &self.key, gone)?;
                     }
                     Ok(())
                 })
@@ -481,8 +509,8 @@ impl Share {
         let (child, epoch) = self
             .store
             .transaction(|tx| {
-                let child = index::child(tx, &self.name, id, name)?;
-                Ok((child, index::epoch(tx, &self.name)?))
+                let child = index::child(tx, &self.key, id, name)?;
+                Ok((child, index::epoch(tx, &self.key)?))
             })
             .map_err(ShareError::from)?;
         node(child, name, meta, epoch).ok_or_else(|| ShareError::Internal.into())
@@ -885,6 +913,72 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
+        client.assert_conformance();
+    }
+
+    /// Each user's home is its own tree in the node index: its own root, IDs
+    /// nobody else's home knows, and an epoch no other home moves.
+    #[tokio::test]
+    async fn test_each_home_is_its_own_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares = HashMap::from([(
+            config::HOME_SHARE.to_string(),
+            config::Share {
+                path: dir.path().to_path_buf(),
+                homes: true,
+            },
+        )]);
+        let auth = crate::auth::testing::service(None, None);
+        let alice = auth.sign_in_as("alice", &[]);
+        let bob = auth.sign_in_as("bob", &[]);
+        let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
+        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let client = TestClient::new(router.build(app).unwrap());
+        let get_as = |token: &str, uri: String| {
+            let request = client.get(&uri).bearer(token);
+            async move { request.send().await }
+        };
+        let root_of = |token: &str| {
+            let request = client.get("/shares/home/root").bearer(token);
+            async move {
+                let response = request.send().await;
+                response.assert_status(StatusCode::OK);
+                response.json::<Got>()
+            }
+        };
+
+        let alice_root = root_of(&alice).await;
+        let bob_root = root_of(&bob).await;
+        assert_ne!(alice_root.id, bob_root.id);
+        std::fs::write(dir.path().join("alice/notes.txt"), "mine").unwrap();
+        let notes = get_as(
+            &alice,
+            format!("/shares/home/nodes/{}/children/notes.txt", alice_root.id),
+        )
+        .await;
+        notes.assert_status(StatusCode::OK);
+        let notes: Got = notes.json();
+
+        // Bob's home knows none of alice's IDs, her root included.
+        for id in [&alice_root.id, &notes.id] {
+            stale_epoch(&get_as(&bob, format!("/shares/home/nodes/{id}")).await);
+            stale_epoch(&get_as(&bob, format!("/shares/home/nodes/{id}/content")).await);
+        }
+        // Retiring one of bob's IDs moves his epoch, not alice's, and leaves
+        // her IDs known.
+        std::fs::write(dir.path().join("bob/gone.txt"), "x").unwrap();
+        let gone: Got = get_as(
+            &bob,
+            format!("/shares/home/nodes/{}/children/gone.txt", bob_root.id),
+        )
+        .await
+        .json();
+        std::fs::remove_file(dir.path().join("bob/gone.txt")).unwrap();
+        let bob_epoch = stale_epoch(&get_as(&bob, format!("/shares/home/nodes/{}", gone.id)).await);
+        assert!(bob_epoch > gone.epoch);
+        let still = get_as(&alice, format!("/shares/home/nodes/{}", notes.id)).await;
+        still.assert_status(StatusCode::OK);
+        assert_eq!(still.json::<Got>().epoch, notes.epoch);
         client.assert_conformance();
     }
 }
