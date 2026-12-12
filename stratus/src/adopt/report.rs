@@ -15,8 +15,9 @@ pub enum Disposition {
     /// Stratus will not fix it, since doing so would delete, move or rewrite
     /// data: the operator must. Adoption changes nothing while one remains.
     Refuse,
-    /// Allowed, and reported on every scan so the operator knows: a name a
-    /// macOS client may mishandle.
+    /// Nothing to do about it itself, and reported so the operator knows: a
+    /// name a macOS client may mishandle, or a directory that could be read
+    /// only once its own fix was applied.
     Notice,
 }
 
@@ -58,6 +59,10 @@ pub enum Finding {
     BadName { path: PathBuf, reason: Invalid },
     /// A directory the scan could not read, so nothing in it was checked.
     Unreadable { path: PathBuf, error: io::ErrorKind },
+    /// A directory the scan could not read until its own owner or mode fix,
+    /// reported just before, is applied. What is inside it is scanned once
+    /// that fix is applied, and reported after this.
+    ReadableOnceFixed { path: PathBuf },
     /// The volume's reserved server-state folder exists but is not a
     /// directory.
     ReservedNotDirectory { path: PathBuf },
@@ -79,7 +84,9 @@ impl Finding {
             | Finding::BadName { .. }
             | Finding::Unreadable { .. }
             | Finding::ReservedNotDirectory { .. } => Disposition::Refuse,
-            Finding::NotNfc { .. } | Finding::Collision { .. } => Disposition::Notice,
+            Finding::NotNfc { .. }
+            | Finding::Collision { .. }
+            | Finding::ReadableOnceFixed { .. } => Disposition::Notice,
         }
     }
 }
@@ -104,6 +111,10 @@ impl fmt::Display for Finding {
             Finding::Unreadable { path, error } => {
                 write!(f, "{path:?}: the directory could not be read: {error}")
             }
+            Finding::ReadableOnceFixed { path } => write!(
+                f,
+                "{path:?}: the directory can be read only once fixed; its contents are scanned then"
+            ),
             Finding::ReservedNotDirectory { path } => write!(
                 f,
                 "{path:?}: reserved for server state, but not a directory"
@@ -161,6 +172,25 @@ impl fmt::Display for Report {
             self.count(Disposition::Notice)
         )
     }
+}
+
+/// Whether any of `findings` is a [`Finding::ReadableOnceFixed`].
+pub(super) fn has_readable_once_fixed(findings: &[Finding]) -> bool {
+    findings
+        .iter()
+        .any(|f| matches!(f, Finding::ReadableOnceFixed { .. }))
+}
+
+/// The directories in `findings` that could be read only once fixed, in
+/// the order found.
+pub(super) fn readable_once_fixed(findings: &[Finding]) -> Vec<PathBuf> {
+    findings
+        .iter()
+        .filter_map(|f| match f {
+            Finding::ReadableOnceFixed { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A fix that could not be applied.

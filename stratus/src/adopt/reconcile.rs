@@ -15,7 +15,7 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 
 use super::report::{Disposition, FixFailure, Report};
-use super::{Owner, fix, is_adopted, scan};
+use super::{Owner, is_adopted, scan, scan_and_fix};
 use crate::config::VolumeConfig;
 
 /// Why a volume could not be reconciled.
@@ -46,13 +46,13 @@ impl Reconciled {
 }
 
 /// Reconcile the adopted volume at `root`: scan it and repair every owner and
-/// mode that drifted, whatever else is found.
+/// mode that drifted, whatever else is found, including inside a directory
+/// that could be read only once its own mode was repaired.
 pub fn reconcile(root: &Path, owner: Owner) -> Result<Reconciled, ReconcileError> {
     if !is_adopted(root) {
         return Err(ReconcileError::NotAdopted);
     }
-    let report = scan(root, owner)?;
-    let failures = fix(root, &report);
+    let (report, failures) = scan_and_fix(root, owner)?;
     Ok(Reconciled { report, failures })
 }
 
@@ -174,7 +174,7 @@ mod tests {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    use crate::adopt::{FILE_MODE, adopt};
+    use crate::adopt::{DIR_MODE, FILE_MODE, adopt};
 
     #[test]
     fn an_unadopted_volume_is_not_reconciled() {
@@ -216,5 +216,31 @@ mod tests {
         );
         // The refused symlink is left in place.
         assert!(fs::symlink_metadata(root.join("link")).is_ok());
+    }
+
+    /// A directory whose drifted mode denies the service access is repaired,
+    /// and drift inside it is repaired too.
+    #[test]
+    fn drift_inside_a_directory_that_drifted_shut_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), b"x").unwrap();
+        adopt(root, Owner::service(), false).unwrap();
+
+        fs::set_permissions(root.join("d/a"), Permissions::from_mode(0o666)).unwrap();
+        fs::set_permissions(root.join("d"), Permissions::from_mode(0o600)).unwrap();
+        let drifted = reconcile(root, Owner::service()).unwrap();
+        assert!(drifted.drifted());
+        assert!(!drifted.report.has_refused(), "{}", drifted.report);
+        assert!(drifted.failures.is_empty(), "{:?}", drifted.failures);
+        assert_eq!(
+            fs::metadata(root.join("d")).unwrap().mode() & 0o7777,
+            DIR_MODE
+        );
+        assert_eq!(
+            fs::metadata(root.join("d/a")).unwrap().mode() & 0o7777,
+            FILE_MODE
+        );
     }
 }

@@ -9,7 +9,9 @@
 //! modes. It never deletes, moves or renames anything, so symlinks, hard
 //! links, special files, non-UTF-8 names and unreadable directories are
 //! refused: while one remains adoption changes nothing, and the operator must
-//! resolve it. Names that are not NFC or that collide by case are allowed and
+//! resolve it. A directory the service owns but cannot read is not refused
+//! when its own mode fix makes it readable: adoption fixes it and scans
+//! inside it. Names that are not NFC or that collide by case are allowed and
 //! reported on every scan.
 //!
 //! A volume is adopted once its reserved folder, [`RESERVED_FOLDER`], exists.
@@ -68,95 +70,138 @@ pub fn is_adopted(root: &Path) -> bool {
 
 /// Report every deviation inside the volume at `root`, changing nothing.
 ///
-/// Fails only when `root` itself cannot be read; a directory inside it that
-/// cannot be read is reported as [`Finding::Unreadable`] and the scan goes on.
+/// Fails only when `root` itself cannot be read. A directory inside it that
+/// cannot be read is reported and the scan goes on: as
+/// [`Finding::ReadableOnceFixed`] where its own owner or mode fix is pending
+/// (its contents are scanned once that fix is applied, see
+/// [`scan_opened`]), and otherwise as [`Finding::Unreadable`].
 pub fn scan(root: &Path, owner: Owner) -> io::Result<Report> {
+    let entries = read_entries(root)?;
     let mut findings = Vec::new();
-    let mut pending = vec![PathBuf::new()];
-    let mut first = true;
-    while let Some(relative) = pending.pop() {
-        let entries = match read_entries(&root.join(&relative)) {
-            Ok(entries) => entries,
-            Err(e) if first => return Err(e),
-            Err(e) => {
-                findings.push(Finding::Unreadable {
-                    path: relative,
-                    error: e.kind(),
-                });
-                continue;
-            }
-        };
-        let at_root = first;
-        first = false;
-
-        let mut keys: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-        let mut directories = Vec::new();
-        for (name, meta) in entries {
-            let path = relative.join(&name);
-            if at_root && name == RESERVED_FOLDER {
-                if meta.file_type().is_dir() {
-                    check_owner_and_mode(&mut findings, &path, &meta, owner, DIR_MODE);
-                } else {
-                    findings.push(Finding::ReservedNotDirectory { path });
-                }
-                continue;
-            }
-
-            match names::check(&name) {
-                Ok(text) => {
-                    if !is_nfc(text) {
-                        findings.push(Finding::NotNfc { path: path.clone() });
-                    }
-                    keys.entry(names::collision_key(text))
-                        .or_default()
-                        .push(path.clone());
-                }
-                Err(reason) => findings.push(Finding::BadName {
-                    path: path.clone(),
-                    reason,
-                }),
-            }
-
-            let kind = meta.file_type();
-            if kind.is_symlink() {
-                findings.push(Finding::Symlink { path });
-            } else if kind.is_dir() {
-                check_owner_and_mode(&mut findings, &path, &meta, owner, DIR_MODE);
-                directories.push(path);
-            } else if kind.is_file() {
-                if meta.nlink() > 1 {
-                    findings.push(Finding::HardLink {
-                        path,
-                        links: meta.nlink(),
-                    });
-                } else {
-                    check_owner_and_mode(&mut findings, &path, &meta, owner, FILE_MODE);
-                }
-            } else {
-                let what = if kind.is_fifo() {
-                    "FIFO"
-                } else if kind.is_socket() {
-                    "socket"
-                } else if kind.is_block_device() {
-                    "block device"
-                } else if kind.is_char_device() {
-                    "character device"
-                } else {
-                    "special file"
-                };
-                findings.push(Finding::Special { path, what });
-            }
-        }
-        findings.extend(
-            keys.into_values()
-                .filter(|paths| paths.len() > 1)
-                .map(|paths| Finding::Collision { paths }),
-        );
-        // Popped last-in first-out: push in reverse so directories are
-        // walked in byte order.
-        pending.extend(directories.into_iter().rev());
-    }
+    let directories = check_directory(&mut findings, Path::new(""), entries, owner, true);
+    walk(root, owner, directories, &mut findings);
     Ok(Report { findings })
+}
+
+/// Scan inside each directory a previous scan reported as
+/// [`Finding::ReadableOnceFixed`] in `findings`, once its fix has been
+/// applied, and report what is found there. A directory still unreadable is
+/// reported as [`Finding::Unreadable`]: its fix did not make it readable.
+pub fn scan_opened(root: &Path, owner: Owner, findings: &[Finding]) -> Report {
+    let mut found = Vec::new();
+    walk(
+        root,
+        owner,
+        report::readable_once_fixed(findings),
+        &mut found,
+    );
+    Report { findings: found }
+}
+
+/// Scan every directory in `pending`, and every directory inside them,
+/// appending what is found to `findings`.
+fn walk(root: &Path, owner: Owner, pending: Vec<PathBuf>, findings: &mut Vec<Finding>) {
+    // Popped last-in first-out: pushed in reverse so directories are walked
+    // in byte order.
+    let mut pending: Vec<PathBuf> = pending.into_iter().rev().collect();
+    while let Some(relative) = pending.pop() {
+        match read_entries(&root.join(&relative)) {
+            Ok(entries) => {
+                let directories = check_directory(findings, &relative, entries, owner, false);
+                pending.extend(directories.into_iter().rev());
+            }
+            // Only the service's own owner or mode fix can grant it access:
+            // with either pending, the directory is read once it is applied.
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    && findings.iter().any(|f| {
+                        matches!(f, Finding::Owner { path, .. } | Finding::Mode { path, .. }
+                            if *path == relative)
+                    }) =>
+            {
+                findings.push(Finding::ReadableOnceFixed { path: relative });
+            }
+            Err(e) => findings.push(Finding::Unreadable {
+                path: relative,
+                error: e.kind(),
+            }),
+        }
+    }
+}
+
+/// Check the `entries` of the directory at `relative`, appending what is
+/// found to `findings`, and return the directories among them to walk.
+fn check_directory(
+    findings: &mut Vec<Finding>,
+    relative: &Path,
+    entries: Vec<(OsString, Metadata)>,
+    owner: Owner,
+    at_root: bool,
+) -> Vec<PathBuf> {
+    let mut keys: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut directories = Vec::new();
+    for (name, meta) in entries {
+        let path = relative.join(&name);
+        if at_root && name == RESERVED_FOLDER {
+            if meta.file_type().is_dir() {
+                check_owner_and_mode(findings, &path, &meta, owner, DIR_MODE);
+            } else {
+                findings.push(Finding::ReservedNotDirectory { path });
+            }
+            continue;
+        }
+
+        match names::check(&name) {
+            Ok(text) => {
+                if !is_nfc(text) {
+                    findings.push(Finding::NotNfc { path: path.clone() });
+                }
+                keys.entry(names::collision_key(text))
+                    .or_default()
+                    .push(path.clone());
+            }
+            Err(reason) => findings.push(Finding::BadName {
+                path: path.clone(),
+                reason,
+            }),
+        }
+
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            findings.push(Finding::Symlink { path });
+        } else if kind.is_dir() {
+            check_owner_and_mode(findings, &path, &meta, owner, DIR_MODE);
+            directories.push(path);
+        } else if kind.is_file() {
+            if meta.nlink() > 1 {
+                findings.push(Finding::HardLink {
+                    path,
+                    links: meta.nlink(),
+                });
+            } else {
+                check_owner_and_mode(findings, &path, &meta, owner, FILE_MODE);
+            }
+        } else {
+            let what = if kind.is_fifo() {
+                "FIFO"
+            } else if kind.is_socket() {
+                "socket"
+            } else if kind.is_block_device() {
+                "block device"
+            } else if kind.is_char_device() {
+                "character device"
+            } else {
+                "special file"
+            };
+            findings.push(Finding::Special { path, what });
+        }
+    }
+    findings.extend(
+        keys.into_values()
+            .filter(|paths| paths.len() > 1)
+            .map(|paths| Finding::Collision { paths }),
+    );
+    directories
 }
 
 /// Report the owner and mode of the entry at `path` where they differ from
@@ -202,8 +247,13 @@ fn read_entries(dir: &Path) -> io::Result<Vec<(OsString, Metadata)>> {
 /// order, so a directory is fixed before anything inside it. Returns the
 /// fixes that failed; the rest were applied.
 pub fn fix(root: &Path, report: &Report) -> Vec<FixFailure> {
+    fix_findings(root, &report.findings)
+}
+
+/// [`fix`] over a slice of findings.
+fn fix_findings(root: &Path, findings: &[Finding]) -> Vec<FixFailure> {
     let mut failures = Vec::new();
-    for finding in &report.findings {
+    for finding in findings {
         let (path, applied) = match finding {
             // The owner first: changing it may clear set-id bits, which the
             // mode is then set over.
@@ -229,6 +279,101 @@ pub fn fix(root: &Path, report: &Report) -> Vec<FixFailure> {
     failures
 }
 
+/// Scan the volume at `root` and fix it: apply every owner and mode fix,
+/// then scan inside each directory that could be read only once fixed, and
+/// fix what is found there, until no such directory remains. Returns
+/// everything found, in the order found, and the fixes that failed.
+///
+/// Fails only when `root` itself cannot be read.
+pub fn scan_and_fix(root: &Path, owner: Owner) -> io::Result<(Report, Vec<FixFailure>)> {
+    let mut report = scan(root, owner)?;
+    let mut failures = fix(root, &report);
+    let mut start = 0;
+    while report::has_readable_once_fixed(&report.findings[start..]) {
+        let inner = scan_opened(root, owner, &report.findings[start..]);
+        failures.extend(fix(root, &inner));
+        start = report.findings.len();
+        report.findings.extend(inner.findings);
+    }
+    Ok((report, failures))
+}
+
+/// Open the directories in `report` that could be read only once fixed:
+/// apply their own owner and mode fixes, scan inside them, and repeat for
+/// any found there, appending what is found to `report`. Stops at the first
+/// refused finding. Returns the fixes applied, in order, so they can be
+/// undone.
+fn open_readable_once_fixed(root: &Path, owner: Owner, report: &mut Report) -> Vec<Finding> {
+    let mut applied = Vec::new();
+    let mut start = 0;
+    while !report.has_refused() && report::has_readable_once_fixed(&report.findings[start..]) {
+        let round = &report.findings[start..];
+        let opened = report::readable_once_fixed(round);
+        let fixes: Vec<Finding> = round
+            .iter()
+            .filter(|f| {
+                matches!(f, Finding::Owner { path, .. } | Finding::Mode { path, .. }
+                    if opened.contains(path))
+            })
+            .cloned()
+            .collect();
+        // A fix that fails leaves its directory unreadable, which the scan
+        // inside it reports as refused.
+        fix_findings(root, &fixes);
+        applied.extend(fixes);
+        let inner = scan_opened(root, owner, round);
+        start = report.findings.len();
+        report.findings.extend(inner.findings);
+    }
+    applied
+}
+
+/// Put back the owners and modes `applied` changed, the last-opened
+/// directory first, each one's owner before its mode as [`fix`] does.
+/// Returns what could not be put back.
+fn undo(root: &Path, applied: &[Finding]) -> Vec<FixFailure> {
+    let mut paths: Vec<&PathBuf> = Vec::new();
+    for finding in applied {
+        if let Finding::Owner { path, .. } | Finding::Mode { path, .. } = finding
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
+    let mut failures = Vec::new();
+    for path in paths.into_iter().rev() {
+        for finding in applied {
+            let restored = match finding {
+                Finding::Owner { path: p, found, .. } if p == path => {
+                    std::os::unix::fs::lchown(root.join(path), Some(found.0), Some(found.1))
+                }
+                _ => continue,
+            };
+            if let Err(error) = restored {
+                failures.push(FixFailure {
+                    path: path.clone(),
+                    error,
+                });
+            }
+        }
+        for finding in applied {
+            let restored = match finding {
+                Finding::Mode { path: p, found, .. } if p == path => {
+                    fs::set_permissions(root.join(path), Permissions::from_mode(*found))
+                }
+                _ => continue,
+            };
+            if let Err(error) = restored {
+                failures.push(FixFailure {
+                    path: path.clone(),
+                    error,
+                });
+            }
+        }
+    }
+    failures
+}
+
 /// Create the volume's reserved folder with [`DIR_MODE`], which marks it
 /// adopted. An existing one is left as it is.
 fn create_reserved(root: &Path) -> io::Result<()> {
@@ -245,8 +390,10 @@ fn create_reserved(root: &Path) -> io::Result<()> {
 pub enum Adopted {
     /// A dry run: nothing was changed.
     DryRun,
-    /// Something was refused, so nothing was changed.
-    Refused,
+    /// Something was refused, so nothing was changed: the owners and modes
+    /// of directories opened to scan inside them were put back, except
+    /// those in `failures`.
+    Refused { failures: Vec<FixFailure> },
     /// Every fix was attempted. The volume is adopted unless one failed.
     Fixed { failures: Vec<FixFailure> },
 }
@@ -255,14 +402,21 @@ pub enum Adopted {
 /// owner and mode and mark it adopted. Nothing is changed while any finding
 /// is refused, and the volume is not marked adopted while a fix failed.
 ///
+/// A directory that can be read only once its own owner or mode is fixed is
+/// fixed first and scanned inside, before anything else is changed; if
+/// anything is refused, its owner and mode are put back. A dry run cannot
+/// see inside one, and reports it as [`Finding::ReadableOnceFixed`].
+///
 /// Adopting an adopted volume scans it again and fixes what drifted.
 pub fn adopt(root: &Path, owner: Owner, dry_run: bool) -> io::Result<(Report, Adopted)> {
-    let report = scan(root, owner)?;
+    let mut report = scan(root, owner)?;
     if dry_run {
         return Ok((report, Adopted::DryRun));
     }
+    let opened = open_readable_once_fixed(root, owner, &mut report);
     if report.has_refused() {
-        return Ok((report, Adopted::Refused));
+        let failures = undo(root, &opened);
+        return Ok((report, Adopted::Refused { failures }));
     }
     let mut failures = fix(root, &report);
     if failures.is_empty()
@@ -308,8 +462,14 @@ pub fn run(volumes: &BTreeMap<String, VolumeConfig>, dry_run: bool) -> bool {
                 };
                 println!("{prefix}: dry run, nothing changed: {would}");
             }
-            Adopted::Refused => {
+            Adopted::Refused { failures } => {
                 ok = false;
+                for failure in &failures {
+                    println!(
+                        "{prefix}: {:?}: its owner or mode could not be put back: {}",
+                        failure.path, failure.error
+                    );
+                }
                 println!(
                     "{prefix}: refused, nothing changed: remove or replace the refused entries and run again"
                 );
@@ -663,7 +823,7 @@ mod tests {
         std::os::unix::fs::symlink("open.txt", vol.path("link")).unwrap();
 
         let (report, adopted) = adopt(vol.root(), Owner::service(), false).unwrap();
-        assert!(matches!(adopted, Adopted::Refused));
+        assert!(matches!(adopted, Adopted::Refused { .. }));
         assert_eq!(report.count(Disposition::Fix), 1);
         assert_eq!(vol.mode("open.txt"), 0o644);
         assert!(!is_adopted(vol.root()));
@@ -698,6 +858,124 @@ mod tests {
         let (report, adopted) = adopt(vol.root(), Owner::service(), false).unwrap();
         assert_eq!(report, Report::default());
         assert!(matches!(adopted, Adopted::Fixed { failures } if failures.is_empty()));
+    }
+
+    /// Whether this process bypasses permission checks, so that no
+    /// directory is unreadable to it.
+    fn privileged() -> bool {
+        rustix::process::geteuid().is_root()
+    }
+
+    /// A directory the service owns but cannot read is fixed and scanned
+    /// inside, at every depth, rather than refused; a dry run reports it
+    /// and changes nothing.
+    #[test]
+    fn a_directory_readable_only_once_fixed_is_fixed_and_scanned() {
+        let vol = Volume::new();
+        vol.dir("locked", DIR_MODE);
+        vol.file("locked/open.txt", 0o644);
+        vol.dir("locked/deeper", DIR_MODE);
+        vol.file("locked/deeper/x", 0o666);
+        fs::set_permissions(vol.path("locked/deeper"), Permissions::from_mode(0o300)).unwrap();
+        fs::set_permissions(vol.path("locked"), Permissions::from_mode(0o600)).unwrap();
+
+        let (report, adopted) = adopt(vol.root(), Owner::service(), true).unwrap();
+        assert!(matches!(adopted, Adopted::DryRun));
+        assert!(!report.has_refused(), "{report}");
+        if !privileged() {
+            assert_eq!(
+                report.findings,
+                vec![
+                    mode("locked", 0o600, DIR_MODE),
+                    Finding::ReadableOnceFixed {
+                        path: "locked".into()
+                    },
+                ]
+            );
+        }
+        assert_eq!(vol.mode("locked"), 0o600);
+
+        let (report, adopted) = adopt(vol.root(), Owner::service(), false).unwrap();
+        assert!(
+            matches!(adopted, Adopted::Fixed { ref failures } if failures.is_empty()),
+            "{adopted:?}\n{report}"
+        );
+        let fixes: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.disposition() == Disposition::Fix)
+            .cloned()
+            .collect();
+        assert_eq!(
+            fixes,
+            vec![
+                mode("locked", 0o600, DIR_MODE),
+                mode("locked/deeper", 0o300, DIR_MODE),
+                mode("locked/open.txt", 0o644, FILE_MODE),
+                mode("locked/deeper/x", 0o666, FILE_MODE),
+            ]
+        );
+        for (path, want) in [
+            ("locked", DIR_MODE),
+            ("locked/deeper", DIR_MODE),
+            ("locked/open.txt", FILE_MODE),
+            ("locked/deeper/x", FILE_MODE),
+        ] {
+            assert_eq!(vol.mode(path), want, "{path}");
+        }
+        assert!(is_adopted(vol.root()));
+        assert_eq!(
+            adopt(vol.root(), Owner::service(), false).unwrap().0,
+            Report::default()
+        );
+    }
+
+    /// Something refused inside a directory readable only once fixed is
+    /// found, and the directory's mode is put back: nothing changes.
+    #[test]
+    fn a_refusal_inside_an_opened_directory_puts_its_mode_back() {
+        let vol = Volume::new();
+        vol.file("open.txt", 0o644);
+        vol.dir("locked", DIR_MODE);
+        vol.file("locked/x", 0o644);
+        std::os::unix::fs::symlink("x", vol.path("locked/link")).unwrap();
+        fs::set_permissions(vol.path("locked"), Permissions::from_mode(0o600)).unwrap();
+
+        let (report, adopted) = adopt(vol.root(), Owner::service(), false).unwrap();
+        assert!(
+            matches!(adopted, Adopted::Refused { ref failures } if failures.is_empty()),
+            "{adopted:?}"
+        );
+        assert!(report.findings.contains(&Finding::Symlink {
+            path: "locked/link".into()
+        }));
+        assert_eq!(vol.mode("locked"), 0o600);
+        assert_eq!(vol.mode("open.txt"), 0o644);
+        assert!(!is_adopted(vol.root()));
+        // Let the temporary directory be removed.
+        fs::set_permissions(vol.path("locked"), Permissions::from_mode(DIR_MODE)).unwrap();
+        assert_eq!(vol.mode("locked/x"), 0o644);
+    }
+
+    /// A directory still unreadable once its fix is applied is refused.
+    #[test]
+    fn a_directory_its_fix_does_not_open_is_refused() {
+        if privileged() {
+            return;
+        }
+        let vol = Volume::new();
+        vol.dir("locked", 0o300);
+        let opened = vec![Finding::ReadableOnceFixed {
+            path: "locked".into(),
+        }];
+        assert_eq!(
+            scan_opened(vol.root(), Owner::service(), &opened).findings,
+            vec![Finding::Unreadable {
+                path: "locked".into(),
+                error: io::ErrorKind::PermissionDenied
+            }]
+        );
+        fs::set_permissions(vol.path("locked"), Permissions::from_mode(DIR_MODE)).unwrap();
     }
 
     /// A fix that fails is reported, and the others are still applied.

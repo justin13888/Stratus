@@ -218,6 +218,32 @@ fn refused_entries_fail_adoption_and_change_nothing() {
     );
 }
 
+/// A directory the service owns with a mode that denies it access is not
+/// refused: adoption fixes its mode, then what is inside it.
+#[test]
+fn a_directory_the_service_cannot_read_is_fixed_not_refused() {
+    let fx = Fixture::new();
+    fx.chmod("files", 0o750);
+    fx.dir("files/private", 0o750);
+    fx.file("files/private/secret.txt", 0o644);
+    fx.chmod("files/private", 0o600);
+
+    let dry = fx.stratus(&["adopt", "--dry-run"]);
+    assert!(dry.success, "{}", dry.stdout);
+    assert_eq!(fx.mode("files/private"), 0o600);
+
+    let run = fx.stratus(&["adopt"]);
+    assert!(run.success, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("volume 'vol': adopted\n"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(fx.mode("files/private"), 0o750);
+    assert_eq!(fx.mode("files/private/secret.txt"), 0o640);
+    assert!(fx.stratus(&["reconcile"]).success);
+}
+
 /// A reserved folder that is not a directory is refused.
 #[test]
 fn a_reserved_path_that_is_not_a_directory_is_refused() {
