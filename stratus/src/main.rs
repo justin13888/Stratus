@@ -667,6 +667,10 @@ mod tests {
 
     impl Served {
         async fn start() -> Self {
+            Self::start_with(HashMap::new()).await
+        }
+
+        async fn start_with(shares: HashMap<String, config::ShareConfig>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             write_certificate(dir.path());
             let tls_config = config::TlsConfig {
@@ -680,7 +684,7 @@ mod tests {
                 &config::NetworkConfig::default(),
             )
             .unwrap();
-            let service = default_router().build(app(HashMap::new())).unwrap();
+            let service = default_router().build(app(shares)).unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let shutdown = Shutdown::on(async move {
                 let _ = stopped.await;
@@ -708,6 +712,34 @@ mod tests {
             drop(self.stop.take());
             self.task.await.unwrap().unwrap();
         }
+
+        /// Write a new certificate and wait until new connections get it.
+        async fn reload_certificate(&self) {
+            let before = presented_certificate(self.addr).await;
+            write_certificate(self.dir.path());
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if presented_certificate(self.addr).await != before {
+                    return;
+                }
+            }
+            panic!("the new certificate was never presented");
+        }
+    }
+
+    /// An HTTP/2 request sender on a new connection to `addr`.
+    async fn h2_sender(
+        addr: SocketAddr,
+    ) -> hyper::client::conn::http2::SendRequest<Empty<bytes::Bytes>> {
+        let stream = handshake(addr, &[b"h2"]).await.unwrap();
+        let (sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        sender
     }
 
     fn write_certificate(dir: &Path) {
@@ -791,6 +823,51 @@ mod tests {
         }
         assert_ne!(after, before, "the new certificate was never presented");
         served.stop().await;
+    }
+
+    /// A download in flight on a generation a reload replaced finishes, even
+    /// once shutdown has begun, and the server stops only after it does.
+    #[tokio::test]
+    async fn test_request_in_flight_on_a_replaced_generation_completes() {
+        let share = tempfile::tempdir().unwrap();
+        // Far past the HTTP/2 flow-control windows, so the server cannot
+        // finish sending it until the client reads.
+        let content: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(share.path().join("big.bin"), &content).unwrap();
+        let mut served = Served::start_with(HashMap::from([(
+            "s".to_string(),
+            ShareConfigBuilder::new(share.path()).guest_ok(true).build(),
+        )]))
+        .await;
+
+        let mut sender = h2_sender(served.addr).await;
+        let request = hyper::Request::get(format!(
+            "https://localhost:{}/shares/s/entries/big.bin",
+            served.addr.port()
+        ))
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        served.reload_certificate().await;
+        drop(served.stop.take());
+        // The current generation has nothing in flight and stops at once;
+        // the server must still wait for the replaced one.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut served.task)
+                .await
+                .is_err(),
+            "the server stopped with a download in flight"
+        );
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(body == content, "the download was cut short or corrupted");
+        tokio::time::timeout(Duration::from_secs(30), served.task)
+            .await
+            .expect("the server did not stop once its connections drained")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
