@@ -248,23 +248,36 @@ async fn main() -> Result<()> {
 
 /// Scan the share at `path` in the background and log every name that breaks
 /// the name policy, without changing anything or delaying startup.
+///
+/// The scan runs on its own detached OS thread rather than tokio's blocking
+/// pool: dropping the runtime waits for every blocking task with no timeout,
+/// so a scan of a large share there would hold the process past its shutdown
+/// drain. Nothing waits for this thread; it ends with the process.
 fn report_names(share: String, path: PathBuf) {
-    tokio::task::spawn_blocking(move || match names::scan(&path) {
-        Ok(findings) => {
-            for finding in &findings {
-                warn!("Share '{}': {}", share, finding);
+    let spawned = std::thread::Builder::new()
+        .name(format!("name-scan-{share}"))
+        .spawn({
+            let share = share.clone();
+            move || match names::scan(&path) {
+                Ok(findings) => {
+                    for finding in &findings {
+                        warn!("Share '{}': {}", share, finding);
+                    }
+                    info!(
+                        "Share '{}': name scan found {} problem(s)",
+                        share,
+                        findings.len()
+                    );
+                }
+                Err(e) => warn!(
+                    "Share '{}': name scan could not read {:?}: {}",
+                    share, path, e
+                ),
             }
-            info!(
-                "Share '{}': name scan found {} problem(s)",
-                share,
-                findings.len()
-            );
-        }
-        Err(e) => warn!(
-            "Share '{}': name scan could not read {:?}: {}",
-            share, path, e
-        ),
-    });
+        });
+    if let Err(e) = spawned {
+        warn!("Share '{}': could not start the name scan: {}", share, e);
+    }
 }
 
 /// The transport settings every server generation is given.
