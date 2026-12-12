@@ -45,6 +45,7 @@ tracing-subscriber = { version = "0.3.20", features = [
     "json",
     "env-filter",
 ] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
