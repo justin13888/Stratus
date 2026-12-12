@@ -115,7 +115,7 @@ When the provider cannot be reached, a refresh that needs it answers `502` and t
 | 401 | An operation needing sign-in was called without a valid access token. |
 | 400 | A malformed request, an unknown or expired sign-in, a code or ID token the provider or Stratus rejected, or a refresh token that is no longer valid. |
 | 404 | `DELETE /auth/sessions/{id}` for a session the caller does not have. |
-| 429 | `POST /auth/sign-in` from a client address with 32 sign-ins already waiting, titled "Too many sign-ins" (or the rate limit, where it is on). |
+| 429 | `POST /auth/sign-in` from a client address with 32 sign-ins already waiting, titled "Too many sign-ins". No other operation answers it; any operation answers the rate limit's 429, where it is on. |
 | 502 | The identity provider could not be reached. |
 | 503 | No `[oidc]` section is configured, 10,000 sign-ins from all clients are waiting, or (for signed-in operations) the state store cannot be read. |
 

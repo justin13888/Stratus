@@ -506,62 +506,7 @@
           }
         }
       },
-      "ProblemStatus429_9720fb68": {
-        "content": {
-          "application/problem+json": {
-            "schema": {
-              "allOf": [
-                {
-                  "$ref": "#/components/schemas/Problem"
-                },
-                {
-                  "properties": {
-                    "type": {
-                      "const": "about:blank",
-                      "type": "string"
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        },
-        "description": "Too many sign-ins; the client has exceeded its request rate",
-        "headers": {
-          "Retry-After": {
-            "description": "How long to wait before retrying, in seconds or as an HTTP-date",
-            "schema": {
-              "type": "string"
-            }
-          },
-          "Server": {
-            "description": "The configured server name.",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          "X-RateLimit-Limit": {
-            "description": "Requests permitted per window",
-            "schema": {
-              "type": "integer"
-            }
-          },
-          "X-RateLimit-Remaining": {
-            "description": "Requests remaining in the current window",
-            "schema": {
-              "type": "integer"
-            }
-          },
-          "X-RateLimit-Reset": {
-            "description": "Seconds until the current window resets",
-            "schema": {
-              "type": "integer"
-            }
-          }
-        }
-      },
-      "ProblemStatus429_d18b9390": {
+      "ProblemStatus429": {
         "content": {
           "application/problem+json": {
             "schema": {
@@ -1524,7 +1469,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "503": {
             "$ref": "#/components/responses/ProblemStatus503_c447396c"
@@ -1578,7 +1523,7 @@
             "$ref": "#/components/responses/ProblemStatus422"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_9720fb68"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -1711,7 +1656,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_9720fb68"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -1816,7 +1761,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_9720fb68"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -1968,7 +1913,59 @@
             "$ref": "#/components/responses/ProblemStatus422"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_9720fb68"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Too many sign-ins; the client has exceeded its request rate",
+            "headers": {
+              "Retry-After": {
+                "description": "How long to wait before retrying, in seconds or as an HTTP-date",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -2023,7 +2020,7 @@
             "$ref": "#/components/responses/ProblemStatus422"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_9720fb68"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -2064,7 +2061,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_9720fb68"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -2190,7 +2187,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "503": {
             "content": {
@@ -2321,7 +2318,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           }
         },
         "summary": "Reports the server's metrics in the Prometheus text exposition format."
@@ -2376,7 +2373,7 @@
             "$ref": "#/components/responses/ProblemStatus409"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -2796,7 +2793,7 @@
             }
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -3079,7 +3076,7 @@
             "$ref": "#/components/responses/ProblemStatus422"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -3229,7 +3226,7 @@
             "$ref": "#/components/responses/ProblemStatus409"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -3491,7 +3488,7 @@
             "$ref": "#/components/responses/ProblemStatus422"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -3559,7 +3556,7 @@
             "$ref": "#/components/responses/ProblemStatus409"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -3616,7 +3613,7 @@
             "$ref": "#/components/responses/ProblemStatus409"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"
@@ -3682,7 +3679,7 @@
             "$ref": "#/components/responses/ProblemStatus409"
           },
           "429": {
-            "$ref": "#/components/responses/ProblemStatus429_d18b9390"
+            "$ref": "#/components/responses/ProblemStatus429"
           },
           "500": {
             "$ref": "#/components/responses/ProblemStatus500"

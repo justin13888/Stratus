@@ -115,7 +115,7 @@ impl AuthService {
         &self,
         request: &SignInRequest,
         client: Option<std::net::IpAddr>,
-    ) -> Result<oidc::Started, AuthError> {
+    ) -> Result<oidc::Started, SignInError> {
         session::check_device_secret(&request.device_secret).map_err(AuthError::BadRequest)?;
         let started = self
             .oidc()?
@@ -300,12 +300,6 @@ pub enum AuthError {
     #[problem(status = 404, title = "Not found")]
     NoSuchSession,
 
-    /// This client has too many sign-ins waiting to be completed. Complete
-    /// one, or wait for them to expire.
-    #[error("too many sign-ins from this client are waiting to be completed")]
-    #[problem(status = 429, title = "Too many sign-ins")]
-    TooManySignIns,
-
     /// The identity provider could not be asked. Try again later.
     #[error("the identity provider could not be reached")]
     #[problem(status = 502, title = "Identity provider unavailable")]
@@ -335,8 +329,9 @@ impl From<OidcError> for AuthError {
         match error {
             OidcError::BadRedirect(reason) => AuthError::BadRequest(reason),
             OidcError::UnknownSignIn => AuthError::UnknownSignIn,
-            OidcError::Busy => AuthError::NotConfigured,
-            OidcError::ClientBusy => AuthError::TooManySignIns,
+            // Only starting a sign-in reports a busy client, and
+            // `SignInError` answers it with a 429 before it gets here.
+            OidcError::Busy | OidcError::ClientBusy => AuthError::NotConfigured,
             OidcError::Rejected(reason) => {
                 warn!("Sign-in rejected: {}", reason);
                 AuthError::Rejected
@@ -345,6 +340,30 @@ impl From<OidcError> for AuthError {
                 warn!("Identity provider unavailable: {}", e);
                 AuthError::ProviderUnavailable
             }
+        }
+    }
+}
+
+/// Why starting a sign-in did not succeed: as any auth operation, or
+/// because the client has too many sign-ins waiting, which no other
+/// operation answers.
+#[derive(Debug, thiserror::Error, ApiError)]
+pub enum SignInError {
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+
+    /// This client has too many sign-ins waiting to be completed. Complete
+    /// one, or wait for them to expire.
+    #[error("too many sign-ins from this client are waiting to be completed")]
+    #[problem(status = 429, title = "Too many sign-ins")]
+    TooManySignIns,
+}
+
+impl From<OidcError> for SignInError {
+    fn from(error: OidcError) -> Self {
+        match error {
+            OidcError::ClientBusy => SignInError::TooManySignIns,
+            other => SignInError::Auth(other.into()),
         }
     }
 }
@@ -482,7 +501,7 @@ pub async fn start_sign_in(
     Inject(auth): Inject<AuthService>,
     forwarded: kynos::http::forwarded::Forwarded,
     Json(request): Json<SignInRequest>,
-) -> Result<Json<SignInStarted>, AuthError> {
+) -> Result<Json<SignInStarted>, SignInError> {
     let started = auth.start_sign_in(&request, forwarded.client()).await?;
     Ok(Json(SignInStarted {
         authorization_url: started.authorization_url,
@@ -796,6 +815,32 @@ mod tests {
         refused.assert_status(StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(refused.json_at::<String>("/title"), "Too many sign-ins");
         client.assert_conformance();
+    }
+
+    /// Only starting a sign-in documents the per-client 429; every other
+    /// operation's 429 is the rate limit alone.
+    #[test]
+    fn test_only_starting_a_sign_in_documents_too_many_sign_ins() {
+        let router = crate::router(&crate::middleware::MiddlewareConfig::default(), 1024).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(&router.openapi().unwrap().to_canonical_json().unwrap()).unwrap();
+        let mut documenting = Vec::new();
+        for item in document["paths"].as_object().unwrap().values() {
+            for operation in item.as_object().unwrap().values() {
+                let Some(mut response) = operation.pointer("/responses/429") else {
+                    continue;
+                };
+                if let Some(reference) = response.get("$ref") {
+                    let name = reference.as_str().unwrap().rsplit('/').next().unwrap();
+                    response = &document["components"]["responses"][name];
+                }
+                let description = response["description"].as_str().unwrap();
+                if description.contains("Too many sign-ins") {
+                    documenting.push(operation["operationId"].as_str().unwrap().to_string());
+                }
+            }
+        }
+        assert_eq!(documenting, ["start_sign_in"]);
     }
 
     #[tokio::test]
