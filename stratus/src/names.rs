@@ -17,7 +17,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::is_nfc;
@@ -65,6 +65,8 @@ impl fmt::Display for Invalid {
     }
 }
 
+impl std::error::Error for Invalid {}
+
 /// Check that `name` may be created, and return it as UTF-8 if so.
 pub fn check(name: &OsStr) -> Result<&str, Invalid> {
     let bytes = name.as_bytes();
@@ -84,6 +86,19 @@ pub fn check(name: &OsStr) -> Result<&str, Invalid> {
         return Err(Invalid::TooLong);
     }
     std::str::from_utf8(bytes).map_err(|_| Invalid::NotUtf8)
+}
+
+/// Check the name the last component of `path` creates.
+///
+/// A path ending in `..`, or naming only a root, creates no name of its own
+/// and is refused.
+pub fn check_last(path: &Path) -> Result<&str, Invalid> {
+    match path.components().next_back() {
+        Some(Component::Normal(name)) => check(name),
+        Some(Component::ParentDir) => Err(Invalid::DotDot),
+        Some(Component::CurDir) => Err(Invalid::Dot),
+        Some(Component::RootDir | Component::Prefix(_)) | None => Err(Invalid::Empty),
+    }
 }
 
 /// The key two names share when a client that ignores case and Unicode
@@ -235,6 +250,19 @@ mod tests {
         ] {
             assert_eq!(check(OsStr::new(name)), Ok(name));
         }
+    }
+
+    #[test]
+    fn check_last_refuses_paths_that_name_nothing_new() {
+        assert_eq!(check_last(Path::new("dir/file")), Ok("file"));
+        assert_eq!(check_last(Path::new("dir/..")), Err(Invalid::DotDot));
+        assert_eq!(check_last(Path::new(".")), Err(Invalid::Dot));
+        assert_eq!(check_last(Path::new("/")), Err(Invalid::Empty));
+        assert_eq!(check_last(Path::new("")), Err(Invalid::Empty));
+        assert_eq!(
+            check_last(Path::new(OsStr::from_bytes(b"dir/\xff"))),
+            Err(Invalid::NotUtf8)
+        );
     }
 
     #[test]

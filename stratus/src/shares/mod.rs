@@ -20,7 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::Identity;
 use crate::config::Share;
-use crate::errors::ShareError;
+use crate::errors::{ShareError, VfsError};
 use crate::vfs::backend::LocalFs;
 use crate::vfs::{Vfs, VfsMetadata};
 
@@ -398,6 +398,9 @@ async fn upload<V: Vfs>(
     // Ensure parent directory exists (create if needed) then re-validate via
     // canonicalize to catch any symlink-based escape in intermediate dirs.
     if let Err(e) = state.vfs.create_dir_all(&parent).await {
+        if let VfsError::BadName(invalid) = e {
+            return Err(ShareError::BadPath(invalid.reason()));
+        }
         warn!(
             "Failed to create parent directories for {:?}: {}",
             target, e
@@ -437,6 +440,9 @@ async fn upload<V: Vfs>(
     }
 
     if let Err(e) = state.vfs.write(&target, body).await {
+        if let VfsError::BadName(invalid) = e {
+            return Err(ShareError::BadPath(invalid.reason()));
+        }
         warn!("Failed to write {:?}: {}", target, e);
         return Err(ShareError::Internal);
     }
@@ -901,6 +907,30 @@ mod tests {
             .await
             .assert_status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert!(!dir.path().join("file.txt").exists());
+        client.assert_conformance();
+    }
+
+    /// A name the name policy refuses is never created, as a file or as a
+    /// missing parent directory.
+    #[tokio::test]
+    async fn test_upload_refuses_names_the_policy_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = alice(one_share("rw", dir.path()));
+        let long = "a".repeat(256);
+        for uri in [
+            format!("/shares/rw/entries/{long}"),
+            format!("/shares/rw/entries/{long}%2Ffile.txt"),
+            "/shares/rw/entries/a%00b".to_string(),
+            "/shares/rw/entries/sub%2Fa%00b%2Ffile.txt".to_string(),
+        ] {
+            client
+                .put(&uri)
+                .body("application/octet-stream", "x")
+                .send()
+                .await
+                .assert_status(StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         client.assert_conformance();
     }
 

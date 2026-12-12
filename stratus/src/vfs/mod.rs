@@ -107,6 +107,10 @@ pub trait Vfs: Send + Sync + Clone + 'static {
     /// Returns a stream of directory entries. This allows for efficient
     /// processing of large directories without loading all entries into memory.
     /// Implementations can stream entries as they are read from the backend.
+    ///
+    /// An entry whose name is not UTF-8 is omitted and logged, never renamed:
+    /// a client could not name it back. The adoption scan (`names::scan`)
+    /// reports it.
     fn read_dir(
         &self,
         path: &Path,
@@ -119,12 +123,15 @@ pub trait Vfs: Send + Sync + Clone + 'static {
 
     /// Create all parent directories for a path if they don't exist
     ///
-    /// Similar to `mkdir -p` on Unix systems.
+    /// Similar to `mkdir -p` on Unix systems. Fails with
+    /// [`VfsError::BadName`], creating nothing, when the name of any directory
+    /// it would create breaks the name policy (`names::check`).
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = Result<(), VfsError>> + Send;
 
     /// Write data to a file, creating it if it doesn't exist
     ///
-    /// This is primarily used for caching operations.
+    /// Fails with [`VfsError::BadName`] when the file's name breaks the name
+    /// policy (`names::check`).
     fn write(
         &self,
         path: &Path,
@@ -135,6 +142,14 @@ pub trait Vfs: Send + Sync + Clone + 'static {
     ///
     /// Used for reading cached HTML files.
     fn read_to_string(&self, path: &Path) -> impl Future<Output = Result<String, VfsError>> + Send;
+
+    /// Rename `from` to `to`, replacing a file at `to`
+    ///
+    /// Fails with [`VfsError::BadName`] when the new name breaks the name
+    /// policy (`names::check`).
+    // Nothing renames yet; the file API (#19) will.
+    #[allow(dead_code)]
+    fn rename(&self, from: &Path, to: &Path) -> impl Future<Output = Result<(), VfsError>> + Send;
 
     /// Remove a single file
     fn remove_file(&self, path: &Path) -> impl Future<Output = Result<(), VfsError>> + Send;
