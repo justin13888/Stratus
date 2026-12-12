@@ -156,7 +156,10 @@ client_id = "stratus"
 [trash]
 # Deleting a file or directory moves it into its volume's trash
 # (<volume>/.stratus/trash), from where it can be restored. A volume that is
-# not adopted has no trash, and nothing on it can be deleted.
+# not adopted has no trash, and nothing on it can be deleted. Nor can anything
+# on a filesystem mounted under a volume (e.g. a share folder that is its own
+# mount or ZFS dataset), since a rename cannot cross into the volume's trash:
+# declare such a filesystem as a volume of its own.
 
 # How many days a deleted entry is kept before it is purged for good
 # (0 keeps the trash forever)

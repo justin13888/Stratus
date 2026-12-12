@@ -7,7 +7,10 @@
 //! as it was in the share: deleting only renames it. Each tree of the node
 //! index has a trash of its own, by its index key, so a home's trash is its
 //! owner's alone. A volume that is not adopted has no reserved folder and so
-//! no trash: nothing on it can be deleted.
+//! no trash: nothing on it can be deleted. Nor can anything on a filesystem
+//! mounted under the volume (a share's folder, or a folder in one, mounted
+//! as a filesystem of its own), since a rename cannot cross into the trash:
+//! such a filesystem has to be configured as a volume of its own.
 //!
 //! Deleting, like moving, needs `write`, and runs as an exclusive subtree
 //! lease its caller takes and releases at once (`tree`). The deleted entry's
@@ -51,6 +54,20 @@ pub enum TrashError {
         type = "urn:stratus:problem:trash-unavailable"
     )]
     Unavailable,
+
+    /// The entry, or the directory to restore into, is on another
+    /// filesystem than its volume's trash (`<volume>/.stratus/trash`): the
+    /// share's folder, or a folder in it, is a filesystem of its own mounted
+    /// under the volume. An entry there cannot be deleted into the trash, nor
+    /// an item restored there; the server's operator has to mount it as a
+    /// volume of its own.
+    #[error("the entry and its volume's trash are on different filesystems")]
+    #[problem(
+        status = 409,
+        title = "Trash on another filesystem",
+        type = "urn:stratus:problem:trash-other-filesystem"
+    )]
+    OtherFilesystem,
 
     /// The share's trash holds no item by that ID: it was restored, purged,
     /// or never there.
@@ -260,7 +277,28 @@ fn now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Whether `error`, from moving an entry into or out of the trash, is the
+/// kernel refusing a rename across filesystems.
+fn across_filesystems(error: &std::io::Error) -> bool {
+    rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::XDEV)
+}
+
 impl Share {
+    /// What `error`, from moving an entry into or out of the trash, answers.
+    /// Unlike a move, which a client can turn into a copy, nothing the
+    /// client can do clears a rename across filesystems here, so it is not a
+    /// `cross-volume` refusal.
+    fn trash_failed(&self, error: &std::io::Error) -> Stop<TrashError> {
+        if across_filesystems(error) {
+            warn!(
+                "Share '{}' has an entry on another filesystem than its volume's trash {:?}: {}",
+                self.name, self.volume, error
+            );
+            return TrashError::OtherFilesystem.into();
+        }
+        self.failed(error).into()
+    }
+
     /// The trash of the share's volume.
     fn open_trash(&self) -> Result<Trash, TrashError> {
         match Trash::open(&self.volume) {
@@ -294,7 +332,7 @@ impl Share {
                 .map_err(refused)?;
             let trash_name = NodeId::random().to_string();
             root.rename_into(&names, &trash, trash_name.as_bytes())
-                .map_err(|e| self.failed(&e))?;
+                .map_err(|e| self.trash_failed(&e))?;
             // Were the store to fail from here, the entry would stay in the
             // trash folder with no record: kept, never purged, and logged.
             let original = names.join(&b'/');
@@ -437,7 +475,7 @@ impl Share {
                 .check_change_in(tx, &self.key, holder, (&[], &[parent]))?
                 .map_err(refused)?;
             root.rename_from(&trash, &trash_name, &to, &name)
-                .map_err(|e| self.failed(&e))?;
+                .map_err(|e| self.trash_failed(&e))?;
             tx.execute("DELETE FROM trash WHERE id = ?1", [item])?;
             if let Some(stale) = index::find_child(tx, parent, &name)? {
                 index::retire(tx, &self.key, stale)?;
@@ -916,6 +954,31 @@ mod tests {
         assert!(dir.path().join("f.txt").is_file());
         assert!(!dir.path().join(".stratus").exists(), "nothing was adopted");
         server.client.assert_conformance();
+    }
+
+    /// A share folder mounted as a filesystem of its own needs a mount, which
+    /// a test cannot make unprivileged: the kernel's EXDEV is fed to the
+    /// answer instead.
+    #[test]
+    fn test_a_trash_on_another_filesystem_is_its_own_refusal() {
+        let volume = tempfile::tempdir().unwrap();
+        let configured = adopted_share_at(volume.path());
+        let share = Share {
+            name: "s".to_string(),
+            key: "s".to_string(),
+            path: configured.path,
+            volume: configured.volume,
+            store: crate::auth::testing::service(None, None).store().clone(),
+        };
+        let answer = |errno: rustix::io::Errno| share.trash_failed(&std::io::Error::from(errno));
+        assert!(matches!(
+            answer(rustix::io::Errno::XDEV),
+            Stop::Refused(TrashError::OtherFilesystem)
+        ));
+        assert!(matches!(
+            answer(rustix::io::Errno::EXIST),
+            Stop::Refused(TrashError::Tree(TreeError::NameTaken))
+        ));
     }
 
     #[tokio::test]

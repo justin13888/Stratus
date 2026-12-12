@@ -201,6 +201,16 @@ pub(super) fn refused(refusal: Refusal) -> TreeError {
     }
 }
 
+/// The refusal `error`, from changing the filesystem, answers, where it is
+/// one the caller can act on rather than a failure of the server.
+fn refusal_of(error: &std::io::Error) -> Option<TreeError> {
+    match rustix::io::Errno::from_io_error(error)? {
+        rustix::io::Errno::EXIST | rustix::io::Errno::NOTEMPTY => Some(TreeError::NameTaken),
+        rustix::io::Errno::XDEV => Some(TreeError::CrossVolume),
+        _ => None,
+    }
+}
+
 impl Share {
     /// Run `f` in one transaction on the state store.
     pub(super) fn change<T, E: From<ShareError>>(
@@ -299,12 +309,9 @@ impl Share {
 
     /// What `error`, from changing the filesystem, answers.
     pub(super) fn failed(&self, error: &std::io::Error) -> Stop {
-        match rustix::io::Errno::from_io_error(error) {
-            Some(rustix::io::Errno::EXIST | rustix::io::Errno::NOTEMPTY) => {
-                TreeError::NameTaken.into()
-            }
-            Some(rustix::io::Errno::XDEV) => TreeError::CrossVolume.into(),
-            _ => {
+        match refusal_of(error) {
+            Some(refusal) => refusal.into(),
+            None => {
                 error!("Failed to change share '{}': {}", self.name, error);
                 ShareError::Internal.into()
             }
@@ -721,5 +728,22 @@ mod tests {
             .await
             .assert_status(StatusCode::CREATED);
         client.assert_conformance();
+    }
+
+    /// A move across filesystems needs a mount inside the share, which a test
+    /// cannot make unprivileged: the kernel's EXDEV is fed to the mapping
+    /// instead.
+    #[test]
+    fn test_a_rename_across_filesystems_is_refused_as_cross_volume() {
+        use super::{TreeError, refusal_of};
+        use rustix::io::Errno;
+        let answer = |errno: Errno| refusal_of(&std::io::Error::from(errno));
+        assert!(matches!(answer(Errno::XDEV), Some(TreeError::CrossVolume)));
+        assert!(matches!(answer(Errno::EXIST), Some(TreeError::NameTaken)));
+        assert!(matches!(
+            answer(Errno::NOTEMPTY),
+            Some(TreeError::NameTaken)
+        ));
+        assert!(answer(Errno::IO).is_none());
     }
 }

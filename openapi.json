@@ -703,104 +703,6 @@
           }
         }
       },
-      "ProblemStatus409_6c945faa": {
-        "content": {
-          "application/problem+json": {
-            "schema": {
-              "oneOf": [
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "urn:stratus:problem:original-location-gone",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ]
-                },
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "urn:stratus:problem:name-taken",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ],
-                  "title": "Name taken"
-                },
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "urn:stratus:problem:cross-volume",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ],
-                  "title": "Cross-volume move"
-                },
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "urn:stratus:problem:lease-conflict",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ],
-                  "title": "Lease conflict"
-                },
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "about:blank",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        },
-        "description": "Original location gone; Name taken; Cross-volume move; Lease conflict; Wrong kind of entry",
-        "headers": {
-          "Server": {
-            "description": "The configured server name.",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "ProblemStatus409_b3c2e115": {
         "content": {
           "application/problem+json": {
@@ -874,6 +776,121 @@
           }
         },
         "description": "Name taken; Cross-volume move; Lease conflict; Wrong kind of entry",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemStatus409_f3378817": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:trash-other-filesystem",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Trash on another filesystem"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:original-location-gone",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Original location gone"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:name-taken",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Name taken"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:cross-volume",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Cross-volume move"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:lease-conflict",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Lease conflict"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Trash on another filesystem; Original location gone; Name taken; Cross-volume move; Lease conflict; Wrong kind of entry",
         "headers": {
           "Server": {
             "description": "The configured server name.",
@@ -5198,7 +5215,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409_6c945faa"
+            "$ref": "#/components/responses/ProblemStatus409_f3378817"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -6343,7 +6360,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409_6c945faa"
+            "$ref": "#/components/responses/ProblemStatus409_f3378817"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -6423,7 +6440,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409_6c945faa"
+            "$ref": "#/components/responses/ProblemStatus409_f3378817"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
