@@ -135,6 +135,28 @@ impl Store {
     }
 }
 
+/// Open the store at `{workdir}/stratus.db` and start replacing
+/// `{workdir}/snapshots/stratus.db` with a snapshot now and every
+/// [`SNAPSHOT_INTERVAL`], as the server does at startup.
+///
+/// Must be called inside a Tokio runtime. The returned handle is the snapshot
+/// task's.
+pub fn start(workdir: &Path) -> Result<(Arc<Store>, tokio::task::JoinHandle<()>), DbError> {
+    let path = workdir.join(FILE_NAME);
+    let store = Arc::new(Store::open(&path)?);
+    info!(
+        "State store {:?} at schema version {}",
+        path,
+        store.schema_version()?
+    );
+    let snapshots = tokio::spawn(snapshot_periodically(
+        store.clone(),
+        workdir.join(SNAPSHOT_DIR).join(FILE_NAME),
+        SNAPSHOT_INTERVAL,
+    ));
+    Ok((store, snapshots))
+}
+
 /// Replace the snapshot at `dest` now and then every `every`, for as long as
 /// the server runs. A failed snapshot is logged and the next one tried.
 pub async fn snapshot_periodically(store: Arc<Store>, dest: PathBuf, every: Duration) {
@@ -369,6 +391,36 @@ mod tests {
             [],
         );
         assert!(dangling.is_err(), "foreign keys should be enforced");
+    }
+
+    fn count_users_at(path: &Path) -> i64 {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        count_users(&conn)
+    }
+
+    /// Time is paused, so the sleeps below advance it instantly; a running
+    /// `spawn_blocking` snapshot holds the clock until it finishes, so each
+    /// sleep returns only after the snapshots due before it are written.
+    #[tokio::test(start_paused = true)]
+    async fn test_start_opens_the_store_and_snapshots_at_startup_and_hourly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, snapshots) = start(dir.path()).unwrap();
+        assert!(dir.path().join(FILE_NAME).is_file());
+        assert_eq!(store.schema_version().unwrap(), latest());
+        let snapshot = dir.path().join(SNAPSHOT_DIR).join(FILE_NAME);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(snapshot.is_file(), "no snapshot at startup");
+        assert_eq!(count_users_at(&snapshot), 0);
+
+        insert_user(&store.conn.lock().unwrap(), "alice");
+        tokio::time::sleep(SNAPSHOT_INTERVAL / 2).await;
+        assert_eq!(count_users_at(&snapshot), 0, "snapshot before the hour");
+
+        tokio::time::sleep(SNAPSHOT_INTERVAL / 2).await;
+        assert_eq!(count_users_at(&snapshot), 1, "no snapshot after an hour");
+
+        snapshots.abort();
     }
 
     #[test]

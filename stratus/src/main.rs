@@ -202,21 +202,13 @@ async fn main() -> Result<()> {
         .map_err(|e| eyre!("Failed to create working directory {:?}: {}", workdir, e))?;
     info!("Working directory: {:?}", workdir);
 
-    let db_path = workdir.join(db::FILE_NAME);
-    let store = Arc::new(
-        db::Store::open(&db_path)
-            .map_err(|e| eyre!("Failed to open the state store {:?}: {}", db_path, e))?,
-    );
-    info!(
-        "State store {:?} at schema version {}",
-        db_path,
-        store.schema_version()?
-    );
-    tokio::spawn(db::snapshot_periodically(
-        store,
-        workdir.join(db::SNAPSHOT_DIR).join(db::FILE_NAME),
-        db::SNAPSHOT_INTERVAL,
-    ));
+    let (_store, _snapshots) = db::start(workdir).map_err(|e| {
+        eyre!(
+            "Failed to open the state store {:?}: {}",
+            workdir.join(db::FILE_NAME),
+            e
+        )
+    })?;
 
     for (name, share_config) in &shares {
         if share_config.enabled {
