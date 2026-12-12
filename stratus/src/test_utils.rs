@@ -8,7 +8,10 @@ use std::path::PathBuf;
 
 /// A share whose files are at `path`.
 pub fn share_at(path: impl Into<PathBuf>) -> Share {
-    Share { path: path.into() }
+    Share {
+        path: path.into(),
+        homes: false,
+    }
 }
 
 /// Builder for creating `NetworkConfig` instances in tests

@@ -46,6 +46,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_sessions.sql"),
     include_str!("migrations/0003_grants.sql"),
+    include_str!("migrations/0004_homes.sql"),
 ];
 
 /// Why the state store could not do what was asked.

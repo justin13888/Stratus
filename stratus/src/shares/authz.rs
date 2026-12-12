@@ -7,6 +7,15 @@
 //! administrator holds `manage` on every share. A share with no grant
 //! matching the caller is not theirs to see at all.
 //!
+//! The home share ([`HOME_SHARE`]), where a volume declares homes, is the one
+//! exception: it takes no grants, and serves every signed-in user their own
+//! home and nothing else, with `write` on it. An administrator holds no more
+//! there than anyone. Its grants are refused where the share is known to be
+//! the home share - by the grants CLI, and by the API, where nobody holds
+//! `manage` on it - not here: without homes, `home` is an ordinary share.
+//!
+//! [`HOME_SHARE`]: crate::config::HOME_SHARE
+//!
 //! The configuration grants nothing, and there is no guest or anonymous
 //! access: a caller without a valid access token never reaches this check,
 //! because the share operations' guard refuses them with 401.

@@ -314,6 +314,13 @@ pub struct SessionsConfig {
 pub struct VolumeConfig {
     /// Where the volume is mounted on the server
     pub path: PathBuf,
+
+    /// Where each user's home is on the volume: a relative folder ending in
+    /// `/{username}`, such as `users/{username}`. Every signed-in user then
+    /// reaches their own home, and nobody else's, through the share named
+    /// [`HOME_SHARE`]. At most one volume may declare it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homes: Option<String>,
 }
 
 /// How a share's files are stored. Fixed when the share is created.
@@ -347,13 +354,26 @@ pub struct ShareConfig {
 /// A share as handlers see it: where its files are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Share {
-    /// The share's directory: its volume's path joined with its folder.
+    /// The share's directory: its volume's path joined with its folder. For
+    /// the home share, the folder the homes are in.
     pub path: PathBuf,
+    /// Whether this is the home share, which serves each caller the home in
+    /// `path` that belongs to them, and takes no grants.
+    pub homes: bool,
 }
 
 /// The directory beside a volume's data that holds server state (trash,
 /// write journals). No share may be, or be inside, it.
 pub const RESERVED_FOLDER: &str = ".stratus";
+
+/// The share each signed-in user reaches their own home through, where a
+/// volume declares `homes`. No configured share may take the name while one
+/// does.
+pub const HOME_SHARE: &str = "home";
+
+/// What a volume's `homes` template ends in: the user's home folder is named
+/// by their username.
+const HOMES_PLACEHOLDER: &str = "/{username}";
 
 /// The longest volume or share name accepted.
 const MAX_NAME_LEN: usize = 64;
@@ -646,9 +666,45 @@ impl ServerConfig {
             });
         }
 
-        let mut share_roots = Vec::with_capacity(self.shares.len());
+        let home_share = HOME_SHARE.to_string();
+        let mut share_roots = Vec::with_capacity(self.shares.len() + 1);
+        for (name, template) in self
+            .volumes
+            .iter()
+            .filter_map(|(name, volume)| Some((name, volume.homes.as_ref()?)))
+        {
+            let bad_homes = |reason| ConfigError::BadHomes {
+                volume: name.clone(),
+                template: template.clone(),
+                reason,
+            };
+            if !share_roots.is_empty() {
+                return Err(bad_homes("another volume already declares homes"));
+            }
+            let folder = homes_folder(template).map_err(bad_homes)?;
+            let root = existing_directory(&self.volumes[name].path.join(folder))
+                .map_err(|_| bad_homes("its folder must exist and be a directory"))?;
+            let volume_root = volume_roots
+                .iter()
+                .find_map(|(volume, root)| (*volume == name).then_some(root))
+                .expect("every volume's root was resolved");
+            let resolved = root
+                .strip_prefix(volume_root)
+                .map_err(|_| bad_homes("its folder resolves outside its volume"))?;
+            check_folder(resolved).map_err(bad_homes)?;
+            // The homes' folder overlaps no share: a share holding it would
+            // serve every home to whoever it grants.
+            share_roots.push((&home_share, root));
+        }
+        // The name is taken only where a volume declares homes: without
+        // them a share may still be called `home`.
+        let declares_homes = !share_roots.is_empty();
+
         for (name, share) in &self.shares {
             check_name("share", name)?;
+            if declares_homes && *name == home_share {
+                return Err(ConfigError::ReservedShareName(name.clone()));
+            }
             let (volume, volume_root) = volume_roots
                 .iter()
                 .find(|(volume, _)| **volume == share.volume)
@@ -698,22 +754,32 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// The configured shares as handlers see them. Call it on a configuration
-    /// [`validate`](Self::validate) accepted: a share on an unknown volume is
-    /// left out.
+    /// The configured shares as handlers see them, with the home share where
+    /// a volume declares homes. Call it on a configuration
+    /// [`validate`](Self::validate) accepted: a share on an unknown volume,
+    /// and an invalid homes template, are left out.
     pub fn resolve_shares(&self) -> HashMap<String, Share> {
-        self.shares
-            .iter()
-            .filter_map(|(name, share)| {
-                let volume = self.volumes.get(&share.volume)?;
-                Some((
-                    name.clone(),
-                    Share {
-                        path: volume.path.join(&share.folder),
-                    },
-                ))
-            })
-            .collect()
+        let shares = self.shares.iter().filter_map(|(name, share)| {
+            let volume = self.volumes.get(&share.volume)?;
+            Some((
+                name.clone(),
+                Share {
+                    path: volume.path.join(&share.folder),
+                    homes: false,
+                },
+            ))
+        });
+        let homes = self.volumes.values().filter_map(|volume| {
+            let folder = homes_folder(volume.homes.as_deref()?).ok()?;
+            Some((
+                HOME_SHARE.to_string(),
+                Share {
+                    path: volume.path.join(folder),
+                    homes: true,
+                },
+            ))
+        });
+        shares.chain(homes).collect()
     }
 }
 
@@ -768,6 +834,21 @@ fn check_folder(folder: &Path) -> Result<(), &'static str> {
     } else {
         Err("it must be a relative path with no '.' or '..'")
     }
+}
+
+/// The folder a `homes` template keeps the homes in: the template with its
+/// trailing `/{username}` removed, which must be a share folder in its own
+/// right.
+fn homes_folder(template: &str) -> Result<&Path, &'static str> {
+    let folder = template
+        .strip_suffix(HOMES_PLACEHOLDER)
+        .ok_or("it must end in '/{username}'")?;
+    if folder.contains(['{', '}']) {
+        return Err("only its last component may be '{username}'");
+    }
+    let folder = Path::new(folder);
+    check_folder(folder)?;
+    Ok(folder)
 }
 
 /// Two of `roots` where one is, or is inside, the other.
@@ -1177,6 +1258,119 @@ mod tests {
         let config = fx.load("").unwrap();
         assert!(config.oidc.is_none());
         assert_eq!(config.sessions.access_token_lifetime, 600);
+    }
+
+    /// Volume `vol` declaring `homes = template`.
+    fn homes(fx: &Fixture, template: &str) -> String {
+        format!("{}homes = {template:?}\n", fx.volume())
+    }
+
+    #[test]
+    fn test_homes_resolve_to_the_home_share() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/users");
+        fx.mkdir("vol/docs");
+        let config = fx
+            .load(&format!(
+                "{}{}",
+                homes(&fx, "users/{username}"),
+                share("docs", "docs")
+            ))
+            .unwrap();
+        let shares = config.resolve_shares();
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[HOME_SHARE].path, fx.path("vol").join("users"));
+        assert!(shares[HOME_SHARE].homes);
+        assert!(!shares["docs"].homes);
+    }
+
+    #[test]
+    fn test_bad_homes_templates_are_refused() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/users/x");
+        fx.mkdir("vol/.stratus");
+        fx.mkdir("outside");
+        std::os::unix::fs::symlink(fx.path("outside"), fx.path("vol/out")).unwrap();
+        for template in [
+            "users",
+            "{username}",
+            "/{username}",
+            "users/{username}/files",
+            "users/{username}x",
+            "{username}/{username}",
+            "users/{group}/{username}",
+            "../users/{username}",
+            "/srv/users/{username}",
+            ".stratus/{username}",
+            "missing/{username}",
+            "out/{username}",
+        ] {
+            let result = fx.load(&homes(&fx, template));
+            assert!(
+                matches!(result, Err(ConfigError::BadHomes { .. })),
+                "{template}: {result:?}"
+            );
+        }
+        fx.load(&homes(&fx, "users/x/{username}")).unwrap();
+    }
+
+    #[test]
+    fn test_only_one_volume_declares_homes() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/users");
+        fx.mkdir("vol2/users");
+        let result = fx.load(&format!(
+            "{}[volumes.vol2]\npath = {:?}\nhomes = \"users/{{username}}\"\n",
+            homes(&fx, "users/{username}"),
+            fx.path("vol2")
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::BadHomes { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// No share may hold the homes or sit among them, and none may take the
+    /// home share's name.
+    #[test]
+    fn test_shares_stay_clear_of_the_homes() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/users/alice");
+        for folder in ["users", "users/alice"] {
+            let result = fx.load(&format!(
+                "{}{}",
+                homes(&fx, "users/{username}"),
+                share("s", folder)
+            ));
+            assert!(
+                matches!(result, Err(ConfigError::OverlappingShares { .. })),
+                "{folder}: {result:?}"
+            );
+        }
+        fx.mkdir("vol/h");
+        let result = fx.load(&format!(
+            "{}{}",
+            homes(&fx, "users/{username}"),
+            share(HOME_SHARE, "h")
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::ReservedShareName(_))),
+            "{result:?}"
+        );
+    }
+
+    /// Without a volume declaring homes, `home` is an ordinary share name:
+    /// a configuration that already uses it still starts.
+    #[test]
+    fn test_home_is_an_ordinary_share_name_without_homes() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/h");
+        let config = fx
+            .load(&format!("{}{}", fx.volume(), share(HOME_SHARE, "h")))
+            .unwrap();
+        let shares = config.resolve_shares();
+        assert!(!shares[HOME_SHARE].homes);
+        assert_eq!(shares[HOME_SHARE].path, fx.path("vol").join("h"));
     }
 
     #[test]
