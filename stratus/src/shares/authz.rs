@@ -853,6 +853,14 @@ mod tests {
 
     /// A change is logged only once its transaction commits: one rolled
     /// back after the change leaves neither a record nor a log line.
+    ///
+    /// tracing caches each callsite's interest process-wide, and other tests
+    /// reach the audit callsite on threads with no subscriber. Once the
+    /// scoped subscriber below raises the max level, one of them can register
+    /// the callsite first, through its own thread's default, and cache
+    /// `never` for it, so the committed change's event would be dropped. So
+    /// the callsite is reached here first, then every cached interest is
+    /// rebuilt with the subscriber in place before the committed change.
     #[test]
     fn test_changes_are_logged_only_once_committed() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -861,6 +869,24 @@ mod tests {
         let events = AuditEvents::default();
         let subscriber = tracing_subscriber::registry().with(events.clone());
         tracing::subscriber::with_default(subscriber, || {
+            // Register the audit callsite, here or on another thread, while
+            // the subscriber is installed. Below the max level the subscriber
+            // raises, the event macro never reaches the callsite at all.
+            change_grants(&store, |tx, audit| {
+                set(
+                    tx,
+                    audit,
+                    &CLI,
+                    "other",
+                    &TargetName::Everyone,
+                    Access::Read,
+                    0,
+                )
+            })
+            .unwrap()
+            .unwrap();
+            let logged_before = events.count();
+
             let rolled_back = change_grants(&store, |tx, audit| {
                 set(
                     tx,
@@ -874,15 +900,19 @@ mod tests {
                 Err::<(), _>(GrantError::Sqlite(rusqlite::Error::InvalidQuery))
             });
             assert!(matches!(rolled_back, Err(DbError::Sqlite(_))));
-            assert_eq!(events.count(), 0);
+            assert_eq!(events.count(), logged_before);
             assert!(
                 store
-                    .transaction(|tx| changes(tx, None))
+                    .transaction(|tx| changes(tx, Some("docs")))
                     .unwrap()
                     .is_empty()
             );
             assert!(store.transaction(|tx| list(tx, "docs")).unwrap().is_empty());
 
+            // The callsite is registered by now, and a thread that cached
+            // `never` for it finished doing so before the transaction above;
+            // rebuilding its interest consults the subscriber.
+            tracing::callsite::rebuild_interest_cache();
             change_grants(&store, |tx, audit| {
                 set(
                     tx,
@@ -896,7 +926,7 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-            assert_eq!(events.count(), 1);
+            assert_eq!(events.count(), logged_before + 1);
         });
     }
 }
