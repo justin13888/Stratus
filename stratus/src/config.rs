@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use crate::errors::ConfigError;
 
@@ -69,9 +69,13 @@ pub struct ServerConfig {
     #[serde(default)]
     pub security: SecurityConfig,
 
-    /// Directory shares configuration (similar to Samba shares)
+    /// The volumes shares live on, by name
     #[serde(default)]
-    pub shares: HashMap<String, ShareConfig>,
+    pub volumes: BTreeMap<String, VolumeConfig>,
+
+    /// The shares, by name
+    #[serde(default)]
+    pub shares: BTreeMap<String, ShareConfig>,
 }
 
 /// Core server settings
@@ -175,8 +179,9 @@ pub struct NetworkConfig {
     #[serde(default = "default_request_timeout")]
     pub request_timeout: u64,
 
-    /// Largest upload body accepted, whatever the share allows (bytes). An
-    /// upload is held in memory while it is received.
+    /// Largest upload body accepted (bytes). This is the only upload size
+    /// cap: shares carry no limit of their own. An upload is held in memory
+    /// while it is received.
     #[serde(default = "default_max_request_size")]
     pub max_request_size: u64,
 
@@ -231,87 +236,56 @@ pub struct SecurityConfig {
     pub compression_min_size: u64,
 }
 
-/// Directory share configuration (similar to Samba shares)
+/// A volume: a directory tree Stratus serves shares from, declared as
+/// `[volumes.<name>]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeConfig {
+    /// Where the volume is mounted on the server
+    pub path: PathBuf,
+}
+
+/// How a share's files are stored. Fixed when the share is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareMode {
+    /// Files are stored as they are sent.
+    Plaintext,
+    /// Files are encrypted end to end by the clients. Not implemented yet:
+    /// a share declaring it is refused at startup.
+    E2ee,
+}
+
+/// A share: one folder of a volume, declared as `[shares.<name>]`.
+///
+/// Who may use a share is not configured here: grants live in the database
+/// (#6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShareConfig {
-    /// Human-readable description of the share
-    #[serde(default)]
-    pub description: Option<String>,
+    /// The name of the volume the share lives on
+    pub volume: String,
 
-    /// Filesystem path to share
-    pub path: PathBuf,
+    /// The share's folder, relative to the volume's path
+    pub folder: PathBuf,
 
-    /// Whether the share is enabled
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-
-    /// Whether the share's directories can be listed
-    #[serde(default = "default_true")]
-    pub browseable: bool,
-
-    /// Whether the share is read-only
-    #[serde(default = "default_false")]
-    pub read_only: bool,
-
-    /// List of users/groups with read access (empty = all authenticated users)
-    #[serde(default)]
-    pub read_list: Vec<String>,
-
-    /// List of users/groups with write access (empty = all authenticated users if not read_only)
-    #[serde(default)]
-    pub write_list: Vec<String>,
-
-    /// List of users/groups with admin access (can modify share settings)
-    #[serde(default)]
-    pub admin_list: Vec<String>,
-
-    /// List of users/groups explicitly denied access
-    #[serde(default)]
-    pub deny_list: Vec<String>,
-
-    /// Allow guest/anonymous access
-    #[serde(default = "default_false")]
-    pub guest_ok: bool,
-
-    /// Maximum number of concurrent connections to this share
-    #[serde(default)]
-    pub max_connections: Option<usize>,
-
-    /// Hide dot files (files starting with '.')
-    #[serde(default = "default_false")]
-    pub hide_dot_files: bool,
-
-    /// Follow symbolic links
-    #[serde(default = "default_false")]
-    pub follow_symlinks: bool,
-
-    /// File patterns to exclude (glob patterns)
-    #[serde(default)]
-    pub exclude_patterns: Vec<String>,
-
-    /// File patterns to include (empty = all files)
-    #[serde(default)]
-    pub include_patterns: Vec<String>,
-
-    /// Enable versioning/snapshots
-    #[serde(default = "default_false")]
-    pub versioning: bool,
-
-    /// Maximum file size allowed for upload (bytes, 0 = unlimited)
-    #[serde(default)]
-    pub max_file_size: u64,
-
-    /// Enable file locking
-    /// TODO: Wire up — implement advisory locks on write operations (open for write, upload, delete)
-    #[serde(default = "default_true")]
-    pub file_locking: bool,
-
-    /// Custom mount point/URL path (defaults to share name)
-    /// TODO: Wire up — register share routes under mount_point instead of the share name key
-    #[serde(default)]
-    pub mount_point: Option<String>,
+    /// How the share's files are stored
+    pub mode: ShareMode,
 }
+
+/// A share as handlers see it: where its files are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    /// The share's directory: its volume's path joined with its folder.
+    pub path: PathBuf,
+}
+
+/// The directory beside a volume's data that holds server state (trash,
+/// write journals). No share may be, or be inside, it.
+pub const RESERVED_FOLDER: &str = ".stratus";
+
+/// The longest volume or share name accepted.
+const MAX_NAME_LEN: usize = 64;
 
 // Default value functions
 fn default_bind_address() -> IpAddr {
@@ -479,74 +453,500 @@ impl ServerConfig {
             return Err(ConfigError::KeyNotFound(self.tls.key_file.clone()));
         }
 
-        // Validate share paths exist and reject unimplemented options
+        let mut volume_roots = Vec::with_capacity(self.volumes.len());
+        for (name, volume) in &self.volumes {
+            check_name("volume", name)?;
+            let root = existing_directory(&volume.path).map_err(|found| match found {
+                Found::Nothing => ConfigError::VolumePathNotFound {
+                    volume: name.clone(),
+                    path: volume.path.clone(),
+                },
+                Found::NotDirectory => ConfigError::VolumePathNotDirectory {
+                    volume: name.clone(),
+                    path: volume.path.clone(),
+                },
+            })?;
+            volume_roots.push((name, root));
+        }
+        if let Some((first, second)) = overlapping(&volume_roots) {
+            return Err(ConfigError::OverlappingVolumes {
+                first: first.clone(),
+                second: second.clone(),
+            });
+        }
+
+        let mut share_roots = Vec::with_capacity(self.shares.len());
         for (name, share) in &self.shares {
-            if !share.path.exists() {
-                return Err(ConfigError::SharePathNotFound {
+            check_name("share", name)?;
+            let (volume, volume_root) = volume_roots
+                .iter()
+                .find(|(volume, _)| **volume == share.volume)
+                .ok_or_else(|| ConfigError::UnknownVolume {
                     share: name.clone(),
-                    path: share.path.clone(),
-                });
-            }
-            if !share.path.is_dir() {
-                return Err(ConfigError::SharePathNotDirectory {
-                    share: name.clone(),
-                    path: share.path.clone(),
-                });
-            }
-            if share.versioning {
+                    volume: share.volume.clone(),
+                })?;
+            if share.mode == ShareMode::E2ee {
                 return Err(ConfigError::UnsupportedShareOption {
                     share: name.clone(),
-                    reason: "versioning is not yet implemented",
+                    reason: "E2EE shares are not implemented yet",
                 });
             }
+            let bad_folder = |reason| ConfigError::BadFolder {
+                share: name.clone(),
+                folder: share.folder.clone(),
+                reason,
+            };
+            check_folder(&share.folder).map_err(bad_folder)?;
+
+            let path = self.volumes[*volume].path.join(&share.folder);
+            let root = existing_directory(&path).map_err(|found| match found {
+                Found::Nothing => ConfigError::SharePathNotFound {
+                    share: name.clone(),
+                    path: path.clone(),
+                },
+                Found::NotDirectory => ConfigError::SharePathNotDirectory {
+                    share: name.clone(),
+                    path: path.clone(),
+                },
+            })?;
+            // The folder may pass through a symlink: what it resolves to must
+            // still be a folder of its volume.
+            let resolved = root
+                .strip_prefix(volume_root)
+                .map_err(|_| bad_folder("it resolves outside its volume"))?;
+            check_folder(resolved).map_err(bad_folder)?;
+            share_roots.push((name, root));
+        }
+        if let Some((first, second)) = overlapping(&share_roots) {
+            return Err(ConfigError::OverlappingShares {
+                first: first.clone(),
+                second: second.clone(),
+            });
         }
 
         Ok(())
     }
+
+    /// The configured shares as handlers see them. Call it on a configuration
+    /// [`validate`](Self::validate) accepted: a share on an unknown volume is
+    /// left out.
+    pub fn resolve_shares(&self) -> HashMap<String, Share> {
+        self.shares
+            .iter()
+            .filter_map(|(name, share)| {
+                let volume = self.volumes.get(&share.volume)?;
+                Some((
+                    name.clone(),
+                    Share {
+                        path: volume.path.join(&share.folder),
+                    },
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Why a path is not an existing directory.
+enum Found {
+    Nothing,
+    NotDirectory,
+}
+
+/// `path` with every symlink resolved, where it is an existing directory.
+fn existing_directory(path: &Path) -> Result<PathBuf, Found> {
+    let resolved = path.canonicalize().map_err(|_| Found::Nothing)?;
+    if resolved.is_dir() {
+        Ok(resolved)
+    } else {
+        Err(Found::NotDirectory)
+    }
+}
+
+/// Refuse a volume or share name that is not 1 to 64 lowercase ASCII
+/// letters, digits, `-` and `_`. A share's name is a URL path segment and a
+/// metric label.
+fn check_name(kind: &'static str, name: &str) -> Result<(), ConfigError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(ConfigError::BadName {
+            kind,
+            name: name.to_string(),
+        })
+    }
+}
+
+/// Refuse a share folder that is not a plain relative path below its volume's
+/// root, or that is the reserved server-state folder or inside it.
+fn check_folder(folder: &Path) -> Result<(), &'static str> {
+    let mut components = folder.components().peekable();
+    match components.peek() {
+        None => return Err("it is the volume's root"),
+        Some(Component::Normal(first)) if *first == RESERVED_FOLDER => {
+            return Err("it is reserved for server state");
+        }
+        _ => {}
+    }
+    if components.all(|c| matches!(c, Component::Normal(_))) {
+        Ok(())
+    } else {
+        Err("it must be a relative path with no '.' or '..'")
+    }
+}
+
+/// Two of `roots` where one is, or is inside, the other.
+fn overlapping<'a>(roots: &[(&'a String, PathBuf)]) -> Option<(&'a String, &'a String)> {
+    roots.iter().enumerate().find_map(|(i, (first, a))| {
+        roots[i + 1..]
+            .iter()
+            .find(|(_, b)| a.starts_with(b) || b.starts_with(a))
+            .map(|(second, _)| (*first, *second))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The example documents every option, so it must parse as it stands:
-    /// `deny_unknown_fields` refuses one that no longer exists.
-    #[test]
-    fn test_example_config_parses() {
-        let text = include_str!("../config.example.toml");
-        let config: ServerConfig = toml::from_str(text).unwrap();
-        assert!(config.shares.contains_key("test"));
-    }
+    use std::collections::BTreeSet;
 
-    /// Every commented-out option in the example parses too.
-    #[test]
-    fn test_example_config_options_parse_uncommented() {
-        let text = include_str!("../config.example.toml");
-        let mut section = String::new();
+    const EXAMPLE: &str = include_str!("../config.example.toml");
+
+    /// The example with every commented-out `# key = value` option enabled.
+    fn uncommented_example() -> String {
         let mut uncommented = String::new();
-        for line in text.lines() {
+        for line in EXAMPLE.lines() {
             let line = line.trim();
-            if line.starts_with('[') {
-                section = line.to_string();
-            }
-            // `# key = value` under a top-level section, not the share examples.
-            if let Some(option) = line.strip_prefix("# ")
-                && !section.starts_with("[shares")
-                && option.contains(" = ")
-                && option
-                    .split(" = ")
-                    .next()
-                    .unwrap()
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c == '_')
-            {
-                uncommented.push_str(option);
-            } else {
-                uncommented.push_str(line);
+            match line.strip_prefix("# ") {
+                Some(option)
+                    if option.split_once(" = ").is_some_and(|(key, _)| {
+                        key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    }) =>
+                {
+                    uncommented.push_str(option)
+                }
+                _ => uncommented.push_str(line),
             }
             uncommented.push('\n');
         }
-        let config: ServerConfig = toml::from_str(&uncommented).unwrap();
+        uncommented
+    }
+
+    /// Every dotted key path in `value`, tables included.
+    fn key_paths(value: &toml::Value) -> BTreeSet<String> {
+        fn walk(value: &toml::Value, prefix: &str, out: &mut BTreeSet<String>) {
+            if let toml::Value::Table(table) = value {
+                for (key, value) in table {
+                    let path = format!("{prefix}{key}");
+                    walk(value, &format!("{path}."), out);
+                    out.insert(path);
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(value, "", &mut out);
+        out
+    }
+
+    /// The example parses as it stands.
+    #[test]
+    fn test_example_config_parses() {
+        let config: ServerConfig = toml::from_str(EXAMPLE).unwrap();
+        assert_eq!(config.volumes["local"].path, Path::new("./test"));
+        assert_eq!(config.shares["files"].mode, ShareMode::Plaintext);
+    }
+
+    /// The example is checked against the schema: with its commented-out
+    /// options enabled it names exactly the keys the schema has, no more (the
+    /// schema refuses unknown keys) and no fewer (serializing what was parsed
+    /// writes every field back).
+    #[test]
+    fn test_example_config_documents_the_schema() {
+        let text = uncommented_example();
+        let config: ServerConfig = toml::from_str(&text).unwrap();
+        let documented = key_paths(&toml::from_str(&text).unwrap());
+        let schema = key_paths(&toml::Value::try_from(&config).unwrap());
+        assert_eq!(documented, schema);
         assert!(config.logging.access_log);
+        assert!(config.server.workdir.is_some());
+    }
+
+    /// A temporary directory holding TLS files and a volume, to write
+    /// configurations against.
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("cert.pem"), "").unwrap();
+            std::fs::write(dir.path().join("key.pem"), "").unwrap();
+            std::fs::create_dir(dir.path().join("vol")).unwrap();
+            Self { dir }
+        }
+
+        /// A path inside the fixture.
+        fn path(&self, relative: &str) -> PathBuf {
+            self.dir.path().join(relative)
+        }
+
+        /// Create the directory `relative` inside the fixture.
+        fn mkdir(&self, relative: &str) {
+            std::fs::create_dir_all(self.path(relative)).unwrap();
+        }
+
+        /// Load a configuration of `rest` after a valid server and TLS
+        /// section, as startup does.
+        fn load(&self, rest: &str) -> Result<ServerConfig, ConfigError> {
+            let text = format!(
+                "[server]\n[tls]\ncert_file = {:?}\nkey_file = {:?}\n{rest}",
+                self.path("cert.pem"),
+                self.path("key.pem"),
+            );
+            let file = self.path("config.toml");
+            std::fs::write(&file, text).unwrap();
+            ServerConfig::from_file(file)
+        }
+
+        /// A volume named `vol` at the fixture's `vol` directory.
+        fn volume(&self) -> String {
+            format!("[volumes.vol]\npath = {:?}\n", self.path("vol"))
+        }
+    }
+
+    /// A plaintext share `name` on volume `vol` at `folder`.
+    fn share(name: &str, folder: &str) -> String {
+        format!("[shares.{name}]\nvolume = \"vol\"\nfolder = {folder:?}\nmode = \"plaintext\"\n")
+    }
+
+    #[test]
+    fn test_shares_resolve_to_their_volume_folder() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/photos/2024");
+        fx.mkdir("vol/docs");
+        let config = fx
+            .load(&format!(
+                "{}{}{}",
+                fx.volume(),
+                share("photos", "photos/2024"),
+                share("docs", "docs")
+            ))
+            .unwrap();
+        let shares = config.resolve_shares();
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares["photos"].path, fx.path("vol").join("photos/2024"));
+        assert_eq!(shares["docs"].path, fx.path("vol").join("docs"));
+    }
+
+    /// Unknown keys, and the options this schema dropped, stop startup.
+    #[test]
+    fn test_unknown_and_removed_keys_are_refused() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/s");
+        let base = format!("{}{}", fx.volume(), share("s", "s"));
+        for extra in [
+            "guest_ok = true",
+            "read_list = [\"alice\"]",
+            "write_list = []",
+            "admin_list = []",
+            "deny_list = []",
+            "read_only = true",
+            "enabled = true",
+            "browseable = true",
+            "path = \"/srv\"",
+            "follow_symlinks = true",
+            "hide_dot_files = true",
+            "max_file_size = 4",
+            "max_connections = 4",
+            "file_locking = true",
+            "mount_point = \"/x\"",
+            "versioning = true",
+            "description = \"d\"",
+        ] {
+            let result = fx.load(&format!("{base}{extra}\n"));
+            assert!(
+                matches!(result, Err(ConfigError::ParseError(_))),
+                "{extra}: {result:?}"
+            );
+        }
+        for section in [
+            "[bogus]\n",
+            "[volumes.vol2]\npath = \"/\"\nenabled = true\n",
+        ] {
+            let result = fx.load(&format!("{base}{section}"));
+            assert!(
+                matches!(result, Err(ConfigError::ParseError(_))),
+                "{section}: {result:?}"
+            );
+        }
+    }
+
+    /// A share states its mode: there is no default to drift from.
+    #[test]
+    fn test_share_mode_is_required() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/s");
+        let result = fx.load(&format!(
+            "{}[shares.s]\nvolume = \"vol\"\nfolder = \"s\"\n",
+            fx.volume()
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::ParseError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_e2ee_share_is_refused_until_implemented() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/s");
+        let result = fx.load(&format!(
+            "{}[shares.s]\nvolume = \"vol\"\nfolder = \"s\"\nmode = \"e2ee\"\n",
+            fx.volume()
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::UnsupportedShareOption { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_share_on_unknown_volume_is_refused() {
+        let fx = Fixture::new();
+        let result = fx.load(&share("s", "s"));
+        assert!(
+            matches!(result, Err(ConfigError::UnknownVolume { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_bad_names_are_refused() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/s");
+        for rest in [
+            format!("{}{}", fx.volume(), share("Upper", "s")),
+            format!("{}{}", fx.volume(), share("\"with space\"", "s")),
+            format!("{}{}", fx.volume(), share(&"a".repeat(65), "s")),
+            format!("[volumes.\"a.b\"]\npath = {:?}\n", fx.path("vol")),
+        ] {
+            let result = fx.load(&rest);
+            assert!(
+                matches!(result, Err(ConfigError::BadName { .. })),
+                "{rest}: {result:?}"
+            );
+        }
+    }
+
+    /// A folder is a plain relative path strictly inside its volume, and not
+    /// the reserved server-state folder.
+    #[test]
+    fn test_bad_folders_are_refused() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/.stratus/x");
+        for folder in [
+            "",
+            ".",
+            "..",
+            "../vol",
+            "a/../..",
+            "/etc",
+            ".stratus",
+            ".stratus/x",
+        ] {
+            let result = fx.load(&format!("{}{}", fx.volume(), share("s", folder)));
+            assert!(
+                matches!(result, Err(ConfigError::BadFolder { .. })),
+                "{folder:?}: {result:?}"
+            );
+        }
+    }
+
+    /// A folder reached through a symlink must still resolve to a folder of
+    /// its volume.
+    #[test]
+    fn test_folder_symlink_leaving_its_volume_is_refused() {
+        let fx = Fixture::new();
+        fx.mkdir("outside");
+        fx.mkdir("vol/.stratus");
+        std::os::unix::fs::symlink(fx.path("outside"), fx.path("vol/out")).unwrap();
+        std::os::unix::fs::symlink(fx.path("vol"), fx.path("vol/root")).unwrap();
+        std::os::unix::fs::symlink(fx.path("vol/.stratus"), fx.path("vol/state")).unwrap();
+        for folder in ["out", "root", "state"] {
+            let result = fx.load(&format!("{}{}", fx.volume(), share("s", folder)));
+            assert!(
+                matches!(result, Err(ConfigError::BadFolder { .. })),
+                "{folder}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_missing_directories_are_refused() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("vol/file"), "").unwrap();
+
+        let result = fx.load(&format!("{}{}", fx.volume(), share("s", "missing")));
+        assert!(
+            matches!(result, Err(ConfigError::SharePathNotFound { .. })),
+            "{result:?}"
+        );
+        let result = fx.load(&format!("{}{}", fx.volume(), share("s", "file")));
+        assert!(
+            matches!(result, Err(ConfigError::SharePathNotDirectory { .. })),
+            "{result:?}"
+        );
+        let result = fx.load(&format!(
+            "[volumes.v]\npath = {:?}\n",
+            fx.path("no-such-volume")
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::VolumePathNotFound { .. })),
+            "{result:?}"
+        );
+        let result = fx.load(&format!("[volumes.v]\npath = {:?}\n", fx.path("vol/file")));
+        assert!(
+            matches!(result, Err(ConfigError::VolumePathNotDirectory { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_overlapping_shares_are_refused() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/a/b");
+        for (first, second) in [("a", "a/b"), ("a", "a"), ("a/b", "a")] {
+            let result = fx.load(&format!(
+                "{}{}{}",
+                fx.volume(),
+                share("one", first),
+                share("two", second)
+            ));
+            assert!(
+                matches!(result, Err(ConfigError::OverlappingShares { .. })),
+                "{first} {second}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_overlapping_volumes_are_refused() {
+        let fx = Fixture::new();
+        fx.mkdir("vol/inner");
+        let result = fx.load(&format!(
+            "{}[volumes.inner]\npath = {:?}\n",
+            fx.volume(),
+            fx.path("vol/inner")
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::OverlappingVolumes { .. })),
+            "{result:?}"
+        );
     }
 }

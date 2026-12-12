@@ -58,12 +58,11 @@ pub struct App {
 }
 
 impl App {
-    fn new(shares: &HashMap<String, config::ShareConfig>, metrics: MetricsHandle) -> Self {
+    fn new(shares: &HashMap<String, config::Share>, metrics: MetricsHandle) -> Self {
         let health = HealthProbe(Arc::new(
             shares
                 .iter()
-                .filter(|(_, cfg)| cfg.enabled)
-                .map(|(name, cfg)| (name.clone(), cfg.path.clone()))
+                .map(|(name, share)| (name.clone(), share.path.clone()))
                 .collect(),
         ));
         Self {
@@ -75,16 +74,16 @@ impl App {
     }
 }
 
-/// The paths of the enabled shares, which `/health` checks are reachable.
+/// The paths of the shares, which `/health` checks are reachable.
 #[derive(Clone)]
 pub struct HealthProbe(Arc<Vec<(String, PathBuf)>>);
 
 /// What `/health` reports.
 #[derive(Schema, Serialize)]
 pub struct HealthReport {
-    /// `ok` when every enabled share is reachable, `degraded` otherwise.
+    /// `ok` when every share is reachable, `degraded` otherwise.
     status: HealthStatus,
-    /// The enabled shares whose directory cannot be reached.
+    /// The shares whose directory cannot be reached.
     unavailable_shares: Vec<String>,
 }
 
@@ -99,15 +98,15 @@ pub enum HealthStatus {
 /// What `/health` answers with.
 #[derive(Reply)]
 pub enum Health {
-    /// Every enabled share is reachable.
-    #[reply(status = 200, description = "every enabled share is reachable")]
+    /// Every share is reachable.
+    #[reply(status = 200, description = "every share is reachable")]
     Ok(HealthReport),
-    /// At least one enabled share is unreachable.
-    #[reply(status = 503, description = "an enabled share is unreachable")]
+    /// At least one share is unreachable.
+    #[reply(status = 503, description = "a share is unreachable")]
     Degraded(HealthReport),
 }
 
-/// Reports whether the server can reach every enabled share.
+/// Reports whether the server can reach every share.
 #[kynos::get("/health")]
 async fn health(Inject(probe): Inject<HealthProbe>) -> Health {
     let mut unavailable = Vec::new();
@@ -164,6 +163,7 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
 
     let config = ServerConfig::from_file("./config.toml")?;
+    let shares = config.resolve_shares();
 
     let ServerConfig {
         server: server_settings,
@@ -172,7 +172,8 @@ async fn main() -> Result<()> {
         logging: logging_config,
         network: network_config,
         security: security_config,
-        shares,
+        volumes,
+        shares: _,
     } = config;
 
     logging::init_logger(&logging_config)?;
@@ -190,7 +191,11 @@ async fn main() -> Result<()> {
         "Network: max_connections={}, timeout={}s",
         network_config.max_connections, network_config.connection_timeout
     );
-    info!("Shares: {} configured", shares.len());
+    info!(
+        "Volumes: {} configured; shares: {} configured",
+        volumes.len(),
+        shares.len()
+    );
 
     let metrics_handle = MetricsHandle(metrics::init_metrics_exporter()?);
 
@@ -210,15 +215,8 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    for (name, share_config) in &shares {
-        if share_config.enabled {
-            info!(
-                "Share '{}' enabled: {:?} (browseable={}, read_only={})",
-                name, share_config.path, share_config.browseable, share_config.read_only
-            );
-        } else {
-            info!("Share '{}' is disabled, skipping", name);
-        }
+    for (name, share) in &shares {
+        info!("Share '{}': {:?}", name, share.path);
     }
 
     let middleware_config = middleware::MiddlewareConfig::from_app_config(
@@ -428,7 +426,7 @@ mod tests {
 
     use super::*;
     use crate::middleware::MiddlewareConfig;
-    use crate::test_utils::ShareConfigBuilder;
+    use crate::test_utils::share_at;
 
     /// The router the default configuration builds.
     fn default_router() -> Sealed<App> {
@@ -439,11 +437,11 @@ mod tests {
         .unwrap()
     }
 
-    fn app(shares: HashMap<String, config::ShareConfig>) -> App {
+    fn app(shares: HashMap<String, config::Share>) -> App {
         App::new(&shares, MetricsHandle::detached())
     }
 
-    fn client(shares: HashMap<String, config::ShareConfig>) -> TestClient<App> {
+    fn client(shares: HashMap<String, config::Share>) -> TestClient<App> {
         TestClient::new(default_router().build(app(shares)).unwrap())
     }
 
@@ -499,10 +497,7 @@ mod tests {
     async fn test_health_with_accessible_share() {
         let dir = tempfile::tempdir().unwrap();
         let mut shares = HashMap::new();
-        shares.insert(
-            "test".to_string(),
-            ShareConfigBuilder::new(dir.path()).build(),
-        );
+        shares.insert("test".to_string(), share_at(dir.path()));
         let client = client(shares);
         client
             .get("/health")
@@ -517,7 +512,7 @@ mod tests {
         let mut shares = HashMap::new();
         shares.insert(
             "missing".to_string(),
-            ShareConfigBuilder::new("/nonexistent/path/that/does/not/exist").build(),
+            share_at("/nonexistent/path/that/does/not/exist"),
         );
         let client = client(shares);
         let report = client.get("/health").send().await;
@@ -679,7 +674,8 @@ mod tests {
             Self::start_with(HashMap::new()).await
         }
 
-        async fn start_with(shares: HashMap<String, config::ShareConfig>) -> Self {
+        /// Serve `shares`, every request coming from a signed-in user.
+        async fn start_with(shares: HashMap<String, config::Share>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             write_certificate(dir.path());
             let tls_config = config::TlsConfig {
@@ -693,7 +689,9 @@ mod tests {
                 &config::NetworkConfig::default(),
             )
             .unwrap();
-            let service = default_router().build(app(shares)).unwrap();
+            let mut app = app(shares);
+            app.identity = Identity::Fixed(auth::User::new("alice"));
+            let service = default_router().build(app).unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let shutdown = Shutdown::on(async move {
                 let _ = stopped.await;
@@ -843,11 +841,8 @@ mod tests {
         // finish sending it until the client reads.
         let content: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
         std::fs::write(share.path().join("big.bin"), &content).unwrap();
-        let mut served = Served::start_with(HashMap::from([(
-            "s".to_string(),
-            ShareConfigBuilder::new(share.path()).guest_ok(true).build(),
-        )]))
-        .await;
+        let mut served =
+            Served::start_with(HashMap::from([("s".to_string(), share_at(share.path()))])).await;
 
         let mut sender = h2_sender(served.addr).await;
         let request = hyper::Request::get(format!(

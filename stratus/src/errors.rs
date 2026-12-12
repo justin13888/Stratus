@@ -46,25 +46,6 @@ pub enum ShareError {
     Internal,
 }
 
-/// The upload is larger than the share accepts.
-#[derive(Debug, Error, ApiError)]
-#[error("the upload is larger than the share's limit of {limit} bytes")]
-#[problem(status = 413, title = "Upload too large")]
-pub struct TooLarge {
-    /// The share's limit, in bytes.
-    #[problem(extension)]
-    pub limit: u64,
-}
-
-/// What an upload answers when it cannot store the file: every share
-/// failure, and an upload over the share's own size limit.
-#[derive(Debug, ApiError)]
-#[problem(transparent, from)]
-pub enum UploadError {
-    Share(ShareError),
-    TooLarge(TooLarge),
-}
-
 /// Virtual filesystem errors
 #[derive(Debug, Error)]
 pub enum VfsError {
@@ -93,11 +74,36 @@ pub enum ConfigError {
     #[error("TLS key file not found: {0:?}")]
     KeyNotFound(PathBuf),
 
+    #[error("Invalid {kind} name {name:?}: use 1 to 64 lowercase letters, digits, '-' and '_'")]
+    BadName { kind: &'static str, name: String },
+
+    #[error("Volume path does not exist: {volume} -> {path:?}")]
+    VolumePathNotFound { volume: String, path: PathBuf },
+
+    #[error("Volume path is not a directory: {volume} -> {path:?}")]
+    VolumePathNotDirectory { volume: String, path: PathBuf },
+
+    #[error("Volumes '{first}' and '{second}' overlap: one is inside the other")]
+    OverlappingVolumes { first: String, second: String },
+
+    #[error("Share '{share}' is on volume '{volume}', which is not declared")]
+    UnknownVolume { share: String, volume: String },
+
+    #[error("Share '{share}' has an invalid folder {folder:?}: {reason}")]
+    BadFolder {
+        share: String,
+        folder: PathBuf,
+        reason: &'static str,
+    },
+
     #[error("Share path does not exist: {share} -> {path:?}")]
     SharePathNotFound { share: String, path: PathBuf },
 
     #[error("Share path is not a directory: {share} -> {path:?}")]
     SharePathNotDirectory { share: String, path: PathBuf },
+
+    #[error("Shares '{first}' and '{second}' overlap: one is inside the other")]
+    OverlappingShares { first: String, second: String },
 
     #[error("Share '{share}' has unsupported option enabled: {reason}")]
     UnsupportedShareOption { share: String, reason: &'static str },
@@ -114,9 +120,6 @@ mod tests {
 
         let error = ShareError::Forbidden("the share is read-only");
         assert_eq!(error.to_string(), "the share is read-only");
-
-        let error = TooLarge { limit: 4 };
-        assert!(error.to_string().contains("4 bytes"));
     }
 
     #[test]
