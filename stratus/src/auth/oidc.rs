@@ -42,6 +42,11 @@ pub const MAX_PENDING: usize = 10_000;
 /// one caller cannot fill [`MAX_PENDING`] and lock everyone else out.
 pub const MAX_PENDING_PER_CLIENT: usize = 32;
 
+/// The most sign-ins one IPv6 /48 may have waiting at once. A /48 is what a
+/// tunnel broker hands out for free, and holds 65,536 /64s, so without this
+/// one caller could fill [`MAX_PENDING`] from 313 /64s of it.
+pub const MAX_PENDING_PER_SITE: usize = 256;
+
 /// How far the provider's clock may be from Stratus's, in seconds.
 const LEEWAY: u64 = 60;
 
@@ -107,7 +112,7 @@ struct Pending {
     device_hash: Hash,
     expires_at: i64,
     /// Where the sign-in was started from, counted against
-    /// [`MAX_PENDING_PER_CLIENT`].
+    /// [`MAX_PENDING_PER_CLIENT`] and [`MAX_PENDING_PER_SITE`].
     client: ClientKey,
 }
 
@@ -120,14 +125,25 @@ pub struct ClientKey(Option<std::net::IpAddr>);
 impl ClientKey {
     /// The key of a request from `address`, as the router resolved it.
     pub fn of(address: Option<std::net::IpAddr>) -> Self {
-        use std::net::{IpAddr, Ipv6Addr};
-        Self(address.map(|address| match address.to_canonical() {
-            IpAddr::V6(v6) => {
-                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
-                IpAddr::V6(Ipv6Addr::from(prefix))
-            }
-            v4 => v4,
-        }))
+        Self(address.map(|address| mask_v6(address.to_canonical(), 64)))
+    }
+
+    /// The wider key this one is also counted under: the /48 of an IPv6
+    /// key, and the key itself otherwise.
+    fn site(self) -> Self {
+        Self(self.0.map(|address| mask_v6(address, 48)))
+    }
+}
+
+/// `address` with all but its first `bits` bits cleared, if it is IPv6.
+fn mask_v6(address: std::net::IpAddr, bits: u32) -> std::net::IpAddr {
+    use std::net::{IpAddr, Ipv6Addr};
+    match address {
+        IpAddr::V6(v6) => {
+            let prefix = u128::from(v6) & !(u128::MAX >> bits);
+            IpAddr::V6(Ipv6Addr::from(prefix))
+        }
+        v4 => v4,
     }
 }
 
@@ -156,9 +172,11 @@ pub struct Oidc {
     username_claim: String,
     groups_claim: String,
     pending: Mutex<HashMap<String, Pending>>,
-    /// [`MAX_PENDING`] and [`MAX_PENDING_PER_CLIENT`], lowered by tests.
+    /// [`MAX_PENDING`], [`MAX_PENDING_PER_CLIENT`] and
+    /// [`MAX_PENDING_PER_SITE`], lowered by tests.
     max_pending: usize,
     max_pending_per_client: usize,
+    max_pending_per_site: usize,
 }
 
 impl Oidc {
@@ -190,6 +208,7 @@ impl Oidc {
             pending: Mutex::new(HashMap::new()),
             max_pending: MAX_PENDING,
             max_pending_per_client: MAX_PENDING_PER_CLIENT,
+            max_pending_per_site: MAX_PENDING_PER_SITE,
         })
     }
 
@@ -198,6 +217,13 @@ impl Oidc {
     pub fn with_pending_caps(mut self, total: usize, per_client: usize) -> Self {
         self.max_pending = total;
         self.max_pending_per_client = per_client;
+        self
+    }
+
+    /// Lower the cap on waiting sign-ins per IPv6 /48, so a test can reach it.
+    #[cfg(test)]
+    pub fn with_pending_site_cap(mut self, per_site: usize) -> Self {
+        self.max_pending_per_site = per_site;
         self
     }
 
@@ -242,6 +268,11 @@ impl Oidc {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.retain(|_, p| p.expires_at > now);
         if pending.values().filter(|p| p.client == client).count() >= self.max_pending_per_client {
+            return Err(OidcError::ClientBusy);
+        }
+        let site = client.site();
+        if pending.values().filter(|p| p.client.site() == site).count() >= self.max_pending_per_site
+        {
             return Err(OidcError::ClientBusy);
         }
         if pending.len() >= self.max_pending {
@@ -1057,6 +1088,49 @@ pub mod tests {
             .await,
             Err(OidcError::Busy)
         ));
+    }
+
+    /// A caller holding a whole IPv6 /48 cannot fill the waiting sign-ins by
+    /// spreading them over its /64s, and its /48 filling up does not keep
+    /// another /48 or an IPv4 client from starting one.
+    #[tokio::test]
+    async fn test_one_ipv6_48_cannot_exhaust_the_waiting_sign_ins() {
+        let idp = FakeIdp::start().await;
+        let oidc = Oidc::new(&idp.config())
+            .unwrap()
+            .with_pending_caps(100, 2)
+            .with_pending_site_cap(3);
+        let start = |address: &str| {
+            let oidc = &oidc;
+            let client = ClientKey::of(Some(address.parse().unwrap()));
+            async move {
+                oidc.start(REDIRECT, session::hash(DEVICE), client, now())
+                    .await
+            }
+        };
+        start("2001:db8:0:1::1").await.unwrap();
+        start("2001:db8:0:2::1").await.unwrap();
+        start("2001:db8:0:2::2").await.unwrap();
+        // A fresh /64 in the same /48 is refused once the /48 is full.
+        assert!(matches!(
+            start("2001:db8:0:3::1").await,
+            Err(OidcError::ClientBusy)
+        ));
+        start("2001:db8:1::1").await.unwrap();
+        start("192.0.2.7").await.unwrap();
+    }
+
+    #[test]
+    fn test_client_keys_group_an_ipv6_64_within_its_48() {
+        let key = |a: &str| ClientKey::of(Some(a.parse().unwrap()));
+        assert_eq!(
+            key("2001:db8:0:1::1").site(),
+            key("2001:db8:0:ffff::1").site()
+        );
+        assert_ne!(key("2001:db8:0::1").site(), key("2001:db8:1::1").site());
+        assert_eq!(key("192.0.2.1").site(), key("192.0.2.1"));
+        assert_ne!(key("192.0.2.1").site(), key("192.0.2.2").site());
+        assert_eq!(ANYWHERE.site(), ANYWHERE);
     }
 
     #[test]
