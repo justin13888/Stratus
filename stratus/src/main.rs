@@ -160,7 +160,7 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
 }
 
 /// How to invoke the binary.
-const USAGE: &str = "usage: stratus [adopt [--dry-run]]";
+const USAGE: &str = "usage: stratus [adopt [--dry-run] | reconcile]";
 
 /// What the command line asks for. Every command reads `./config.toml`.
 #[derive(Debug, PartialEq, Eq)]
@@ -170,6 +170,9 @@ enum Command {
     /// `stratus adopt [--dry-run]`: adopt every configured volume, or with
     /// `--dry-run` only report what adoption would do.
     Adopt { dry_run: bool },
+    /// `stratus reconcile`: repair drift on every adopted volume and report
+    /// it as an error.
+    Reconcile,
 }
 
 /// The command the arguments after the program name ask for.
@@ -183,6 +186,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
         [] => Ok(Command::Serve),
         ["adopt"] => Ok(Command::Adopt { dry_run: false }),
         ["adopt", "--dry-run"] => Ok(Command::Adopt { dry_run: true }),
+        ["reconcile"] => Ok(Command::Reconcile),
         _ => Err(eyre!("{USAGE}")),
     }
 }
@@ -198,11 +202,17 @@ async fn main() -> Result<ExitCode> {
     let config = ServerConfig::from_file("./config.toml")?;
     match command {
         Command::Serve => run_server(config).await.map(|()| ExitCode::SUCCESS),
-        Command::Adopt { dry_run } => Ok(if adopt::run(&config.volumes, dry_run) {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        }),
+        Command::Adopt { dry_run } => Ok(exit_code(adopt::run(&config.volumes, dry_run))),
+        Command::Reconcile => Ok(exit_code(adopt::reconcile::run(&config.volumes))),
+    }
+}
+
+/// The exit code of a command that succeeded or not.
+fn exit_code(success: bool) -> ExitCode {
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -262,8 +272,8 @@ async fn run_server(config: ServerConfig) -> Result<()> {
 
     for (name, share) in &shares {
         info!("Share '{}': {:?}", name, share.path);
-        report_names(name.clone(), share.path.clone());
     }
+    adopt::reconcile::at_startup(&volumes);
 
     let middleware_config = middleware::MiddlewareConfig::from_app_config(
         &security_config,
@@ -288,40 +298,6 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         Shutdown::signals(),
     )
     .await
-}
-
-/// Scan the share at `path` in the background and log every name that breaks
-/// the name policy, without changing anything or delaying startup.
-///
-/// The scan runs on its own detached OS thread rather than tokio's blocking
-/// pool: dropping the runtime waits for every blocking task with no timeout,
-/// so a scan of a large share there would hold the process past its shutdown
-/// drain. Nothing waits for this thread; it ends with the process.
-fn report_names(share: String, path: PathBuf) {
-    let spawned = std::thread::Builder::new()
-        .name(format!("name-scan-{share}"))
-        .spawn({
-            let share = share.clone();
-            move || match names::scan(&path) {
-                Ok(findings) => {
-                    for finding in &findings {
-                        warn!("Share '{}': {}", share, finding);
-                    }
-                    info!(
-                        "Share '{}': name scan found {} problem(s)",
-                        share,
-                        findings.len()
-                    );
-                }
-                Err(e) => warn!(
-                    "Share '{}': name scan could not read {:?}: {}",
-                    share, path, e
-                ),
-            }
-        });
-    if let Err(e) = spawned {
-        warn!("Share '{}': could not start the name scan: {}", share, e);
-    }
 }
 
 /// The transport settings every server generation is given.
@@ -524,6 +500,7 @@ mod tests {
         };
         assert_eq!(parse(&[]), Some(Command::Serve));
         assert_eq!(parse(&["adopt"]), Some(Command::Adopt { dry_run: false }));
+        assert_eq!(parse(&["reconcile"]), Some(Command::Reconcile));
         assert_eq!(
             parse(&["adopt", "--dry-run"]),
             Some(Command::Adopt { dry_run: true })

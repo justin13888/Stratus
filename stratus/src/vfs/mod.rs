@@ -109,7 +109,7 @@ pub trait Vfs: Send + Sync + Clone + 'static {
     /// Implementations can stream entries as they are read from the backend.
     ///
     /// An entry whose name is not UTF-8 is omitted and logged, never renamed:
-    /// a client could not name it back. The adoption scan (`names::scan`)
+    /// a client could not name it back. The adoption scan (`adopt::scan`)
     /// reports it.
     fn read_dir(
         &self,

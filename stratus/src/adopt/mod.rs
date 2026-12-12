@@ -20,6 +20,7 @@
 //! The scan assumes nothing else writes the volume while it runs: Stratus is
 //! its only writer, and a fix acts on the path the scan saw.
 
+pub mod reconcile;
 pub mod report;
 
 use std::collections::BTreeMap;
@@ -547,6 +548,45 @@ mod tests {
             ])
         );
         assert!(report.is_clean());
+    }
+
+    /// Every name finding is reported at every depth, including under a
+    /// non-UTF-8 directory, which is still descended into.
+    #[test]
+    fn scan_reports_names_at_every_depth() {
+        let vol = Volume::new();
+        let non_utf8_dir = PathBuf::from(OsStr::from_bytes(b"\xffdir"));
+        vol.file("Readme", FILE_MODE);
+        vol.file("README", FILE_MODE);
+        vol.dir("sub", DIR_MODE);
+        vol.file("sub/n\u{303}.txt", FILE_MODE);
+        vol.dir(&non_utf8_dir, DIR_MODE);
+        vol.file(non_utf8_dir.join("Inner"), FILE_MODE);
+        vol.file(non_utf8_dir.join("inner"), FILE_MODE);
+        std::os::unix::fs::symlink("Readme", vol.path(non_utf8_dir.join("link"))).unwrap();
+
+        let report = scan(vol.root(), Owner::service()).unwrap();
+        assert_eq!(
+            sorted(report.findings),
+            sorted(vec![
+                Finding::Collision {
+                    paths: vec!["README".into(), "Readme".into()]
+                },
+                Finding::NotNfc {
+                    path: "sub/n\u{303}.txt".into()
+                },
+                Finding::BadName {
+                    path: non_utf8_dir.clone(),
+                    reason: names::Invalid::NotUtf8
+                },
+                Finding::Collision {
+                    paths: vec![non_utf8_dir.join("Inner"), non_utf8_dir.join("inner")]
+                },
+                Finding::Symlink {
+                    path: non_utf8_dir.join("link")
+                },
+            ])
+        );
     }
 
     /// The reserved folder's own owner and mode are checked, and nothing

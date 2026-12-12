@@ -236,3 +236,44 @@ fn a_reserved_path_that_is_not_a_directory_is_refused() {
     );
     assert!(fx.path(".stratus").is_file());
 }
+
+/// `stratus reconcile` refuses a volume not yet adopted, reports drift on an
+/// adopted one as a failure while repairing it, and is clean once repaired.
+#[test]
+fn reconcile_reports_and_repairs_drift() {
+    let fx = Fixture::new();
+    fx.samba_tree();
+
+    let unadopted = fx.stratus(&["reconcile"]);
+    assert!(!unadopted.success, "{}", unadopted.stdout);
+    assert!(
+        unadopted.stdout.contains("the volume is not adopted"),
+        "{}",
+        unadopted.stdout
+    );
+    assert_eq!(fx.mode("files/Documents/notes.txt"), 0o666);
+
+    assert!(fx.stratus(&["adopt"]).success);
+    let clean = fx.stratus(&["reconcile"]);
+    assert!(clean.success, "{}", clean.stdout);
+    assert_eq!(
+        clean.stdout,
+        "volume 'vol': 0 to fix, 0 refused, 0 notice(s)\nvolume 'vol': no drift\n"
+    );
+
+    fx.chmod("files/Documents/notes.txt", 0o666);
+    std::os::unix::fs::symlink("notes.txt", fx.path("files/Documents/link")).unwrap();
+    let drift = fx.stratus(&["reconcile"]);
+    assert!(!drift.success, "{}", drift.stdout);
+    for line in [
+        "fix: \"files/Documents/notes.txt\": mode 0666, not 0640",
+        "refused: \"files/Documents/link\": a symlink",
+        "drifted: 1 repaired, 1 refused left for the operator",
+    ] {
+        assert!(drift.stdout.contains(line), "{line}\n{}", drift.stdout);
+    }
+    assert_eq!(fx.mode("files/Documents/notes.txt"), 0o640);
+
+    fs::remove_file(fx.path("files/Documents/link")).unwrap();
+    assert!(fx.stratus(&["reconcile"]).success);
+}
