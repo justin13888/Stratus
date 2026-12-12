@@ -21,6 +21,7 @@ use tracing::{error, info, warn};
 
 mod auth;
 mod config;
+mod db;
 mod errors;
 mod logging;
 mod metrics;
@@ -200,6 +201,14 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(workdir)
         .map_err(|e| eyre!("Failed to create working directory {:?}: {}", workdir, e))?;
     info!("Working directory: {:?}", workdir);
+
+    let (_store, _snapshots) = db::start(workdir).map_err(|e| {
+        eyre!(
+            "Failed to open the state store {:?}: {}",
+            workdir.join(db::FILE_NAME),
+            e
+        )
+    })?;
 
     for (name, share_config) in &shares {
         if share_config.enabled {
