@@ -653,6 +653,89 @@
           }
         }
       },
+      "ProblemStatus409_b3c2e115": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:name-taken",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Name taken"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:cross-volume",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Cross-volume move"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:lease-conflict",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Lease conflict"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Name taken; Cross-volume move; Lease conflict; Wrong kind of entry",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ProblemStatus410": {
         "content": {
           "application/problem+json": {
@@ -1735,6 +1818,24 @@
         ],
         "type": "object"
       },
+      "Destination": {
+        "description": "What moving or renaming an entry takes.",
+        "properties": {
+          "name": {
+            "description": "Its name there: one name the name policy accepts.",
+            "type": "string"
+          },
+          "parent": {
+            "description": "The ID of the directory to move the entry into: the one it is in, to\nrename it in place.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "parent",
+          "name"
+        ],
+        "type": "object"
+      },
       "DirEntry": {
         "description": "One entry of a directory listing.",
         "properties": {
@@ -1996,6 +2097,19 @@
           "exclusive"
         ],
         "type": "string"
+      },
+      "NewDirectory": {
+        "description": "What creating a directory takes.",
+        "properties": {
+          "name": {
+            "description": "The new directory's name: one name the name policy accepts.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
       },
       "Node": {
         "description": "An entry of a share, as the filesystem describes it now.",
@@ -4969,6 +5083,184 @@
           }
         ],
         "summary": "Lists a page of a directory's children."
+      },
+      "post": {
+        "operationId": "create_directory",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The node's ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDirectory"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Node"
+                }
+              }
+            },
+            "description": "the directory was created",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_4840ca35"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_b3c2e115"
+          },
+          "410": {
+            "$ref": "#/components/responses/StaleNodeProblemStatus410"
+          },
+          "413": {
+            "$ref": "#/components/responses/ProblemStatus413"
+          },
+          "415": {
+            "$ref": "#/components/responses/ProblemStatus415"
+          },
+          "422": {
+            "$ref": "#/components/responses/ProblemStatus422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Creates a directory in a directory."
       }
     },
     "/shares/{share}/nodes/{id}/children/{name}": {
@@ -5361,6 +5653,95 @@
           }
         ],
         "summary": "Acquires a lease on an entry."
+      }
+    },
+    "/shares/{share}/nodes/{id}/move": {
+      "post": {
+        "description": "A directory moves with everything in it, which keeps its IDs too. The\nshare's root cannot be moved, and a directory cannot be moved into itself.",
+        "operationId": "move_node",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The node's ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Destination"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/NodeStatus200"
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_4840ca35"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_b3c2e115"
+          },
+          "410": {
+            "$ref": "#/components/responses/StaleNodeProblemStatus410"
+          },
+          "413": {
+            "$ref": "#/components/responses/ProblemStatus413"
+          },
+          "415": {
+            "$ref": "#/components/responses/ProblemStatus415"
+          },
+          "422": {
+            "$ref": "#/components/responses/ProblemStatus422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Moves or renames an entry, keeping its ID."
       }
     },
     "/shares/{share}/root": {

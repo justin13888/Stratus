@@ -8,7 +8,8 @@
 //! reached entry's parent and name; what an entry holds is always read from
 //! the filesystem.
 //!
-//! An ID outlives renames of nothing: once the filesystem no longer holds an
+//! An entry moved or renamed through the API (`tree`) keeps its ID, and so
+//! does everything in it. Otherwise, once the filesystem no longer holds an
 //! entry under the parent and name its ID was given for, the ID is retired,
 //! with every ID under it, and the share's index epoch moves forward. An
 //! unknown or retired ID answers a distinct 410 problem carrying the current
@@ -20,6 +21,7 @@
 pub mod feed;
 pub mod index;
 pub mod leases;
+pub mod tree;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;

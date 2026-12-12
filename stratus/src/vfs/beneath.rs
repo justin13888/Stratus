@@ -1,4 +1,5 @@
-//! Opening entries of a share by their names, never leaving the share.
+//! Opening, creating and moving entries of a share by their names, never
+//! leaving the share.
 //!
 //! The node API (`shares::nodes`) reaches an entry by the names the node
 //! index holds for it. Each name is one component the name policy accepted,
@@ -6,7 +7,9 @@
 //! `openat2` relative to the share's root with `RESOLVE_BENEATH` and
 //! `RESOLVE_NO_SYMLINKS`, so the kernel refuses a path that would climb out
 //! of the root or pass through a symlink anywhere, the last component
-//! included, whatever a concurrent writer swapped in.
+//! included, whatever a concurrent writer swapped in. A directory is created,
+//! and an entry renamed, relative to a directory opened that way, and a
+//! rename never replaces what it finds (`RENAME_NOREPLACE`).
 //!
 //! Every call blocks: run it off the async runtime's worker threads.
 
@@ -16,7 +19,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
 
 /// How every open below resolves its path.
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
@@ -110,29 +113,46 @@ impl Root {
     /// Open the entry `names` leads to from the root, the root itself where
     /// `names` is empty.
     fn open_at(&self, names: &[Vec<u8>], flags: OFlags) -> io::Result<OwnedFd> {
-        let mut path = Vec::new();
-        for name in names {
-            // The index only holds names the policy accepted; this is the
-            // check that a `/` or an empty name cannot change what is opened
-            // regardless.
-            if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
-                return Err(io::Error::from(rustix::io::Errno::INVAL));
-            }
-            if !path.is_empty() {
-                path.push(b'/');
-            }
-            path.extend_from_slice(name);
-        }
-        if path.is_empty() {
-            path.push(b'.');
-        }
-        Ok(rustix::fs::openat2(
-            &self.0,
-            OsStr::from_bytes(&path),
-            flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            RESOLVE,
-        )?)
+        open_beneath(&self.0, names, flags)
+    }
+
+    /// The directory holding the entry `names` leads to, opened, and the
+    /// entry's name in it. The root is held by nothing in the share, so
+    /// asking for its directory is refused.
+    fn parent_of<'a>(&self, names: &'a [Vec<u8>]) -> io::Result<(OwnedFd, &'a [u8])> {
+        let (name, parent) = names
+            .split_last()
+            .ok_or_else(|| io::Error::from(rustix::io::Errno::INVAL))?;
+        check_component(name)?;
+        Ok((
+            self.open_at(parent, OFlags::RDONLY | OFlags::DIRECTORY)?,
+            name,
+        ))
+    }
+
+    /// Create the directory `name` in the directory `parent` leads to, with
+    /// the mode adoption keeps (`adopt::DIR_MODE`), narrowed by the umask.
+    /// Fails with `EEXIST` where anything already has the name.
+    pub fn mkdir(&self, parent: &[Vec<u8>], name: &[u8]) -> io::Result<()> {
+        check_component(name)?;
+        let dir = self.open_at(parent, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        rustix::fs::mkdirat(
+            &dir,
+            OsStr::from_bytes(name),
+            Mode::from_raw_mode(crate::adopt::DIR_MODE),
+        )?;
+        Ok(())
+    }
+
+    /// Move the entry `from` leads to into the directory `to` leads to, as
+    /// `name`, never replacing anything already there: fails with `EEXIST`
+    /// where something has the name, and with `EXDEV` where the two are on
+    /// different filesystems.
+    pub fn rename(&self, from: &[Vec<u8>], to: &[Vec<u8>], name: &[u8]) -> io::Result<()> {
+        check_component(name)?;
+        let (from_dir, from_name) = self.parent_of(from)?;
+        let to_dir = self.open_at(to, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        rename_noreplace(&from_dir, from_name, &to_dir, name)
     }
 
     /// What the filesystem says of the entry `names` leads to.
@@ -192,6 +212,58 @@ impl Root {
         }
         Ok(Ok((meta, entries)))
     }
+}
+
+/// Refuse a name that could change what a path made of it opens: an empty
+/// one, `.`, `..`, or one holding a `/` or a NUL. Every name reaching here
+/// passed the name policy; this holds regardless.
+fn check_component(name: &[u8]) -> io::Result<()> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
+    {
+        return Err(io::Error::from(rustix::io::Errno::INVAL));
+    }
+    Ok(())
+}
+
+/// Open the entry `names` leads to from the directory `dir`, `dir` itself
+/// where `names` is empty, never leaving it nor passing a symlink.
+fn open_beneath(dir: &OwnedFd, names: &[Vec<u8>], flags: OFlags) -> io::Result<OwnedFd> {
+    let mut path = Vec::new();
+    for name in names {
+        check_component(name)?;
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+    }
+    if path.is_empty() {
+        path.push(b'.');
+    }
+    Ok(rustix::fs::openat2(
+        dir,
+        OsStr::from_bytes(&path),
+        flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        RESOLVE,
+    )?)
+}
+
+/// Rename `from_name` in `from_dir` to `to_name` in `to_dir`, unless
+/// something has that name there.
+fn rename_noreplace(
+    from_dir: &OwnedFd,
+    from_name: &[u8],
+    to_dir: &OwnedFd,
+    to_name: &[u8],
+) -> io::Result<()> {
+    rustix::fs::renameat_with(
+        from_dir,
+        OsStr::from_bytes(from_name),
+        to_dir,
+        OsStr::from_bytes(to_name),
+        RenameFlags::NOREPLACE,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -290,6 +362,71 @@ mod tests {
         let not_file = root.open_file(&names("dir")).unwrap().unwrap_err();
         assert_eq!(not_file.kind, Kind::Directory);
         assert!(is_gone(&root.stat(&names("missing")).unwrap_err()));
+    }
+
+    fn errno(error: &io::Error) -> Option<rustix::io::Errno> {
+        rustix::io::Errno::from_io_error(error)
+    }
+
+    #[test]
+    fn test_mkdir_never_replaces_and_stays_inside() {
+        let (share, _outside, root) = fixture();
+        root.mkdir(&names("dir"), b"new").unwrap();
+        assert!(share.path().join("dir/new").is_dir());
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(share.path().join("dir/new"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o7777 & !crate::adopt::DIR_MODE, 0);
+        for taken in [&b"new"[..], b"file"] {
+            let error = root.mkdir(&names("dir"), taken).unwrap_err();
+            assert_eq!(errno(&error), Some(rustix::io::Errno::EXIST));
+        }
+        // Not through a symlink, nor with a name that is a path.
+        assert!(is_gone(&root.mkdir(&names("inner"), b"x").unwrap_err()));
+        for bad in [&b".."[..], b".", b"", b"a/b", b"a\0"] {
+            assert!(root.mkdir(&[], bad).is_err(), "{bad:?}");
+        }
+        assert!(!share.path().join("dir/x").exists());
+    }
+
+    #[test]
+    fn test_rename_never_replaces() {
+        let (share, _outside, root) = fixture();
+        std::fs::write(share.path().join("other"), "other").unwrap();
+        root.rename(&names("dir/file"), &[], b"moved").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(share.path().join("moved")).unwrap(),
+            "inside"
+        );
+        let error = root.rename(&names("moved"), &[], b"other").unwrap_err();
+        assert_eq!(errno(&error), Some(rustix::io::Errno::EXIST));
+        assert_eq!(
+            std::fs::read_to_string(share.path().join("other")).unwrap(),
+            "other",
+            "nothing was replaced"
+        );
+        // A directory moves with what is in it; never into itself.
+        root.rename(&names("moved"), &names("dir"), b"file")
+            .unwrap();
+        root.rename(&names("dir"), &[], b"renamed").unwrap();
+        assert!(share.path().join("renamed/file").is_file());
+        assert!(
+            root.rename(&names("renamed"), &names("renamed"), b"x")
+                .is_err()
+        );
+        // Neither end passes a symlink, and the root is held by nothing.
+        assert!(is_gone(
+            &root.rename(&names("inner/file"), &[], b"y").unwrap_err()
+        ));
+        assert!(is_gone(
+            &root
+                .rename(&names("other"), &names("inner"), b"y")
+                .unwrap_err()
+        ));
+        assert!(root.rename(&[], &names("renamed"), b"root").is_err());
+        assert!(root.rename(&names("other"), &[], b"..").is_err());
     }
 
     /// A write changes the version; a read does not.

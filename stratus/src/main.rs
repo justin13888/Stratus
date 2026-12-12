@@ -175,6 +175,8 @@ pub fn router(middleware: &middleware::MiddlewareConfig, max_upload: u64) -> Res
             shares::nodes::list_children,
             shares::nodes::lookup_child,
             shares::nodes::read_content,
+            shares::nodes::tree::create_directory,
+            shares::nodes::tree::move_node,
             shares::nodes::feed::watch_changes,
             shares::nodes::leases::acquire_lease,
             shares::nodes::leases::renew_lease,
