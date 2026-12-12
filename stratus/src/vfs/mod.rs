@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod beneath;
 pub mod local_fs;
 
 use crate::errors::VfsError;
