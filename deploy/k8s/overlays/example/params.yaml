@@ -1,4 +1,5 @@
-# The deployment's parameters, read by components/params and never applied.
+# The deployment's parameters, read by the replacements in this overlay's
+# kustomization.yaml and never applied.
 apiVersion: v1
 kind: ConfigMap
 metadata:
