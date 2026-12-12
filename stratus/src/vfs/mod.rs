@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod beneath;
+pub mod journal;
 pub mod local_fs;
 
 use crate::errors::VfsError;
@@ -130,18 +131,6 @@ pub trait Vfs: Send + Sync + Clone + 'static {
     /// [`VfsError::BadName`], creating nothing, when the name of any directory
     /// it would create breaks the name policy (`names::check`).
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = Result<(), VfsError>> + Send;
-
-    /// Write data to a file, creating it if it doesn't exist
-    ///
-    /// A new local file is created with the mode adoption keeps
-    /// (`adopt::FILE_MODE`), narrowed by the process's umask; an existing
-    /// file keeps its mode. Fails with [`VfsError::BadName`] when the file's name breaks the name
-    /// policy (`names::check`).
-    fn write(
-        &self,
-        path: &Path,
-        contents: &[u8],
-    ) -> impl Future<Output = Result<(), VfsError>> + Send;
 
     /// Read the entire contents of a file as a string
     ///

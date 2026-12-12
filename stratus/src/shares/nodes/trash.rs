@@ -697,7 +697,7 @@ mod tests {
         let store = auth.store().clone();
         let shares = HashMap::from([("s".to_string(), share)]);
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         Server {
             client: TestClient::new(router.build(app).unwrap()),
             tokens,
@@ -1057,6 +1057,7 @@ mod tests {
             key: "s".to_string(),
             path: configured.path,
             volume: configured.volume,
+            journals: configured.journals,
             store: crate::auth::testing::service(None, None).store().clone(),
         };
         let answer = |errno: rustix::io::Errno| share.trash_failed(&std::io::Error::from(errno));

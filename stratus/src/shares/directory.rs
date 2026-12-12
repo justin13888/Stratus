@@ -9,7 +9,7 @@ use crate::errors::{ShareError, VfsError};
 use crate::vfs::Vfs;
 
 /// What a directory entry is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Schema, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Schema, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,

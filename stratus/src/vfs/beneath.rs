@@ -130,20 +130,6 @@ impl Root {
         ))
     }
 
-    /// Create the directory `name` in the directory `parent` leads to, with
-    /// the mode adoption keeps (`adopt::DIR_MODE`), narrowed by the umask.
-    /// Fails with `EEXIST` where anything already has the name.
-    pub fn mkdir(&self, parent: &[Vec<u8>], name: &[u8]) -> io::Result<()> {
-        check_component(name)?;
-        let dir = self.open_at(parent, OFlags::RDONLY | OFlags::DIRECTORY)?;
-        rustix::fs::mkdirat(
-            &dir,
-            OsStr::from_bytes(name),
-            Mode::from_raw_mode(crate::adopt::DIR_MODE),
-        )?;
-        Ok(())
-    }
-
     /// Move the entry `from` leads to into the directory `to` leads to, as
     /// `name`, never replacing anything already there: fails with `EEXIST`
     /// where something has the name, and with `EXDEV` where the two are on
@@ -200,6 +186,74 @@ impl Root {
         // back in blocking mode.
         rustix::fs::fcntl_setfl(&file, OFlags::empty())?;
         Ok(Ok((file, meta)))
+    }
+
+    /// Open the regular file `names` leads to for writing, without truncating
+    /// it, with what the filesystem says of the file opened. Anything else is
+    /// refused with `Ok(Err(meta))`, before a byte of it is written.
+    pub fn open_file_for_write(
+        &self,
+        names: &[Vec<u8>],
+    ) -> io::Result<Result<(std::fs::File, Meta), Meta>> {
+        // Opening a FIFO for writing without blocking fails rather than wait
+        // for a reader; `stat` tells what it was.
+        let fd = match self.open_at(names, OFlags::WRONLY | OFlags::NONBLOCK) {
+            Ok(fd) => fd,
+            Err(e)
+                if matches!(
+                    rustix::io::Errno::from_io_error(&e),
+                    Some(rustix::io::Errno::NXIO | rustix::io::Errno::ISDIR)
+                ) =>
+            {
+                return self.stat(names).map(Err);
+            }
+            Err(e) => return Err(e),
+        };
+        let meta = Meta::of(&rustix::fs::fstat(&fd)?);
+        if meta.kind != Kind::File {
+            return Ok(Err(meta));
+        }
+        let file = std::fs::File::from(fd);
+        rustix::fs::fcntl_setfl(&file, OFlags::empty())?;
+        Ok(Ok((file, meta)))
+    }
+
+    /// Create the entry `name`, of `kind`, in the directory `parent` leads
+    /// to, with the mode adoption keeps (`adopt::FILE_MODE` or
+    /// `adopt::DIR_MODE`) narrowed by the process's umask, and say what the
+    /// filesystem says of it.
+    ///
+    /// Never replaces anything: an entry already holding the name fails with
+    /// `EEXIST`. `parent` naming something other than a directory fails with
+    /// `ENOTDIR`. `kind` is [`Kind::File`] or [`Kind::Directory`].
+    pub fn create(&self, parent: &[Vec<u8>], name: &[u8], kind: Kind) -> io::Result<Meta> {
+        check_component(name)?;
+        let dir = self.open_at(parent, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        let name = OsStr::from_bytes(name);
+        match kind {
+            Kind::File => {
+                let fd = rustix::fs::openat(
+                    &dir,
+                    name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(crate::adopt::FILE_MODE),
+                )?;
+                Ok(Meta::of(&rustix::fs::fstat(&fd)?))
+            }
+            Kind::Directory => {
+                rustix::fs::mkdirat(&dir, name, Mode::from_raw_mode(crate::adopt::DIR_MODE))?;
+                Ok(Meta::of(&rustix::fs::statat(
+                    &dir,
+                    name,
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )?))
+            }
+            Kind::Other => Err(io::Error::from(rustix::io::Errno::INVAL)),
+        }
     }
 
     /// The entries of the directory `names` leads to, with what the
@@ -472,29 +526,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mkdir_never_replaces_and_stays_inside() {
-        let (share, _outside, root) = fixture();
-        root.mkdir(&names("dir"), b"new").unwrap();
-        assert!(share.path().join("dir/new").is_dir());
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(share.path().join("dir/new"))
-                .unwrap()
-                .permissions(),
-        );
-        assert_eq!(mode & 0o7777 & !crate::adopt::DIR_MODE, 0);
-        for taken in [&b"new"[..], b"file"] {
-            let error = root.mkdir(&names("dir"), taken).unwrap_err();
-            assert_eq!(errno(&error), Some(rustix::io::Errno::EXIST));
-        }
-        // Not through a symlink, nor with a name that is a path.
-        assert!(is_gone(&root.mkdir(&names("inner"), b"x").unwrap_err()));
-        for bad in [&b".."[..], b".", b"", b"a/b", b"a\0"] {
-            assert!(root.mkdir(&[], bad).is_err(), "{bad:?}");
-        }
-        assert!(!share.path().join("dir/x").exists());
-    }
-
-    #[test]
     fn test_rename_never_replaces() {
         let (share, _outside, root) = fixture();
         std::fs::write(share.path().join("other"), "other").unwrap();
@@ -530,6 +561,75 @@ mod tests {
         ));
         assert!(root.rename(&[], &names("renamed"), b"root").is_err());
         assert!(root.rename(&names("other"), &[], b"..").is_err());
+    }
+
+    /// Entries are created only inside, never over anything, and never
+    /// through a symlink.
+    #[test]
+    fn test_creates_entries_inside_only() {
+        let (share, outside, root) = fixture();
+        let file = root.create(&names("dir"), b"new", Kind::File).unwrap();
+        assert_eq!((file.kind, file.size), (Kind::File, 0));
+        let dir = root.create(&[], b"sub", Kind::Directory).unwrap();
+        assert_eq!(dir.kind, Kind::Directory);
+        assert!(share.path().join("dir/new").is_file());
+        assert!(share.path().join("sub").is_dir());
+        // The modes adoption keeps, or narrower where the umask says so.
+        let mode = |path: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(share.path().join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("dir/new") & !crate::adopt::FILE_MODE, 0);
+        assert_eq!(mode("sub") & !crate::adopt::DIR_MODE, 0);
+
+        for (parent, name) in [("", "dir"), ("dir", "file"), ("", "escape")] {
+            let error = root
+                .create(&names(parent), name.as_bytes(), Kind::File)
+                .unwrap_err();
+            assert_eq!(
+                rustix::io::Errno::from_io_error(&error),
+                Some(rustix::io::Errno::EXIST),
+                "{parent}/{name}"
+            );
+        }
+        for parent in ["escape", "inner", "dir/file"] {
+            let error = root.create(&names(parent), b"x", Kind::File).unwrap_err();
+            assert!(is_gone(&error), "{parent}: {error}");
+        }
+        for bad in [&b".."[..], b".", b"a/b", b""] {
+            assert!(root.create(&[], bad, Kind::File).is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+    }
+
+    /// Only a regular file is opened for writing, and opening it keeps what
+    /// it holds.
+    #[test]
+    fn test_opens_only_files_for_writing() {
+        let (share, _outside, root) = fixture();
+        let (file, meta) = root
+            .open_file_for_write(&names("dir/file"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.size, 6);
+        drop(file);
+        assert_eq!(
+            std::fs::read_to_string(share.path().join("dir/file")).unwrap(),
+            "inside"
+        );
+        let not_file = root
+            .open_file_for_write(&names("dir"))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(not_file.kind, Kind::Directory);
+        for path in ["escape", "file_link", "inner/file"] {
+            let error = root.open_file_for_write(&names(path)).unwrap_err();
+            assert!(is_gone(&error), "{path}: {error}");
+        }
     }
 
     /// A write changes the version; a read does not.

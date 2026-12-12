@@ -14,6 +14,7 @@ pub fn share_at(path: impl Into<PathBuf>) -> Share {
         volume: path.clone(),
         path,
         homes: false,
+        journals: test_journals(),
     }
 }
 
@@ -26,7 +27,23 @@ pub fn adopted_share_at(volume: &std::path::Path) -> Share {
         path: volume.join("files"),
         homes: false,
         volume: volume.to_path_buf(),
+        journals: test_journals(),
     }
+}
+
+/// The home share, with the homes in `path`.
+pub fn homes_at(path: impl Into<PathBuf>) -> Share {
+    Share {
+        homes: true,
+        ..share_at(path)
+    }
+}
+
+/// Where the shares of tests keep write journals: outside every share, so
+/// no listing shows them. Each journal is named by its lease's random ID, so
+/// tests running at once never share one.
+fn test_journals() -> PathBuf {
+    std::env::temp_dir().join("stratus-test-journals")
 }
 
 /// Builder for creating `NetworkConfig` instances in tests

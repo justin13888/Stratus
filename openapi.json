@@ -372,6 +372,56 @@
           }
         }
       },
+      "ProblemStatus400_d4bd8cbf": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "properties": {
+                          "detail": {
+                            "type": "string"
+                          },
+                          "pointer": {
+                            "format": "json-pointer",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "pointer",
+                          "detail"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "type": {
+                      "const": "about:blank",
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "description": "Bad Request; Bad range; Bad lease ID; Bad node ID; Bad request; Bad grant",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ProblemStatus400_f8f70284": {
         "content": {
           "application/problem+json": {
@@ -703,6 +753,121 @@
           }
         }
       },
+      "ProblemStatus409_85ed95ab": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:stale-token",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Stale fencing token"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:ranges-mismatch",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Ranges do not match"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:write-in-progress",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Write in progress"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:lease-conflict",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Lease conflict"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:too-many-leases",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Too many leases"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Stale fencing token; Ranges do not match; Write in progress; Lease conflict; Too many leases; Wrong kind of entry",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ProblemStatus409_b3c2e115": {
         "content": {
           "application/problem+json": {
@@ -959,7 +1124,43 @@
           }
         }
       },
-      "ProblemStatus413": {
+      "ProblemStatus413_18313090": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                {
+                  "properties": {
+                    "limit": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "type": {
+                      "const": "about:blank",
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "description": "Payload Too Large; Range too large",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemStatus413_dd805de7": {
         "content": {
           "application/problem+json": {
             "schema": {
@@ -1405,6 +1606,43 @@
           }
         },
         "description": "Stale node ID",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "StaleVersionProblemStatus412": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                {
+                  "properties": {
+                    "type": {
+                      "const": "urn:stratus:problem:stale-version",
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Stale version",
         "headers": {
           "Server": {
             "description": "The configured server name.",
@@ -1918,6 +2156,101 @@
             }
           }
         }
+      },
+      "WriteProgressStatus200": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/WriteProgress"
+            }
+          }
+        },
+        "description": "OK",
+        "headers": {
+          "Cache-Control": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+            "required": true
+          },
+          "Referrer-Policy": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "const": "no-referrer",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A request this response causes carries no `Referer`",
+            "required": true
+          },
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          "Strict-Transport-Security": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+          },
+          "X-Content-Type-Options": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "const": "nosniff",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The response is not to be read as any type but its `Content-Type`",
+            "required": true
+          },
+          "X-Frame-Options": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "const": "DENY",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The response is not to be rendered in a frame",
+            "required": true
+          },
+          "X-RateLimit-Limit": {
+            "description": "Requests permitted per window",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          "X-RateLimit-Remaining": {
+            "description": "Requests remaining in the current window",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          "X-RateLimit-Reset": {
+            "description": "Seconds until the current window resets",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -1929,6 +2262,26 @@
           "manage"
         ],
         "type": "string"
+      },
+      "ByteRange": {
+        "description": "One range of a file: `length` bytes from `offset`.",
+        "properties": {
+          "length": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "offset": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "offset",
+          "length"
+        ],
+        "type": "object"
       },
       "Change": {
         "description": "One thing a client should do about what it cached of the share.",
@@ -2008,6 +2361,46 @@
         "required": [
           "directory",
           "entries"
+        ],
+        "type": "object"
+      },
+      "CommitRequest": {
+        "description": "What a commit takes.",
+        "properties": {
+          "base_version": {
+            "description": "The file's version the write applies to.",
+            "type": "string"
+          },
+          "fencing_token": {
+            "description": "The lease's fencing token.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "lease": {
+            "description": "The exclusive lease's ID.",
+            "type": "string"
+          },
+          "ranges": {
+            "description": "The ranges the client sent, which must be exactly the ranges\nacknowledged. Overlapping or touching ranges are merged.",
+            "items": {
+              "$ref": "#/components/schemas/ByteRange"
+            },
+            "type": "array"
+          },
+          "size": {
+            "description": "The file's length once committed: shorter than now truncates it,\nlonger extends it with zeros where no range was written. At least\nwhere the last range ends.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lease",
+          "fencing_token",
+          "base_version",
+          "ranges",
+          "size"
         ],
         "type": "object"
       },
@@ -2319,16 +2712,21 @@
         ],
         "type": "string"
       },
-      "NewDirectory": {
-        "description": "What creating a directory takes.",
+      "NewChild": {
+        "description": "What creating an entry takes.",
         "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/EntryKind",
+            "description": "A file, created empty, or a directory."
+          },
           "name": {
-            "description": "The new directory's name: one name the name policy accepts.",
+            "description": "Its name: one name the name policy accepts, compared byte for byte.",
             "type": "string"
           }
         },
         "required": [
-          "name"
+          "name",
+          "kind"
         ],
         "type": "object"
       },
@@ -2664,6 +3062,29 @@
           "items"
         ],
         "type": "object"
+      },
+      "WriteProgress": {
+        "description": "What the server holds of a write under a lease.",
+        "properties": {
+          "base_version": {
+            "description": "The file's version the acknowledged ranges apply to; absent before\nthe first range.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ranges": {
+            "description": "The ranges acknowledged, merged where they touch, in order.",
+            "items": {
+              "$ref": "#/components/schemas/ByteRange"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ranges"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -2837,7 +3258,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"
@@ -3227,7 +3648,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"
@@ -3334,7 +3755,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"
@@ -3964,289 +4385,6 @@
           }
         ],
         "summary": "Downloads a file from a share."
-      },
-      "put": {
-        "description": "Missing parent directories are created.",
-        "operationId": "put_entry",
-        "parameters": [
-          {
-            "description": "The share's configured name.",
-            "in": "path",
-            "name": "share",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The entry's path relative to the share root, with each `/` sent as\n`%2F`.",
-            "in": "path",
-            "name": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/octet-stream": {
-              "schema": {}
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "the file was created",
-            "headers": {
-              "Cache-Control": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "no-store",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
-                "required": true
-              },
-              "Referrer-Policy": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "no-referrer",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "A request this response causes carries no `Referer`",
-                "required": true
-              },
-              "Server": {
-                "description": "The configured server name.",
-                "required": true,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Strict-Transport-Security": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
-              },
-              "X-Content-Type-Options": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "nosniff",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "The response is not to be read as any type but its `Content-Type`",
-                "required": true
-              },
-              "X-Frame-Options": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "DENY",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "The response is not to be rendered in a frame",
-                "required": true
-              },
-              "X-RateLimit-Limit": {
-                "description": "Requests permitted per window",
-                "schema": {
-                  "type": "integer"
-                }
-              },
-              "X-RateLimit-Remaining": {
-                "description": "Requests remaining in the current window",
-                "schema": {
-                  "type": "integer"
-                }
-              },
-              "X-RateLimit-Reset": {
-                "description": "Seconds until the current window resets",
-                "schema": {
-                  "type": "integer"
-                }
-              }
-            }
-          },
-          "204": {
-            "description": "the file was replaced",
-            "headers": {
-              "Cache-Control": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "no-store",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
-                "required": true
-              },
-              "Referrer-Policy": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "no-referrer",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "A request this response causes carries no `Referer`",
-                "required": true
-              },
-              "Server": {
-                "description": "The configured server name.",
-                "required": true,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Strict-Transport-Security": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
-              },
-              "X-Content-Type-Options": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "nosniff",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "The response is not to be read as any type but its `Content-Type`",
-                "required": true
-              },
-              "X-Frame-Options": {
-                "content": {
-                  "text/plain": {
-                    "schema": {
-                      "const": "DENY",
-                      "type": "string"
-                    }
-                  }
-                },
-                "description": "The response is not to be rendered in a frame",
-                "required": true
-              },
-              "X-RateLimit-Limit": {
-                "description": "Requests permitted per window",
-                "schema": {
-                  "type": "integer"
-                }
-              },
-              "X-RateLimit-Remaining": {
-                "description": "Requests remaining in the current window",
-                "schema": {
-                  "type": "integer"
-                }
-              },
-              "X-RateLimit-Reset": {
-                "description": "Seconds until the current window resets",
-                "schema": {
-                  "type": "integer"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
-          },
-          "401": {
-            "$ref": "#/components/responses/ProblemStatus401"
-          },
-          "403": {
-            "$ref": "#/components/responses/ProblemStatus403"
-          },
-          "404": {
-            "$ref": "#/components/responses/ProblemStatus404"
-          },
-          "406": {
-            "$ref": "#/components/responses/ProblemStatus406"
-          },
-          "408": {
-            "$ref": "#/components/responses/ProblemStatus408"
-          },
-          "409": {
-            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
-          },
-          "413": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "const": "about:blank",
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            },
-            "description": "the request body exceeds the configured limit",
-            "headers": {
-              "Server": {
-                "description": "The configured server name.",
-                "required": true,
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "415": {
-            "$ref": "#/components/responses/ProblemStatus415"
-          },
-          "422": {
-            "$ref": "#/components/responses/ProblemStatus422"
-          },
-          "429": {
-            "$ref": "#/components/responses/ProblemStatus429"
-          },
-          "500": {
-            "$ref": "#/components/responses/ProblemStatus500"
-          },
-          "503": {
-            "$ref": "#/components/responses/ProblemStatus503_c447396c"
-          }
-        },
-        "security": [
-          {
-            "AccessToken": []
-          }
-        ],
-        "summary": "Uploads a file to a share, creating or replacing it."
       }
     },
     "/shares/{share}/grants": {
@@ -4635,7 +4773,7 @@
             "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"
@@ -4795,7 +4933,7 @@
             "AccessToken": []
           }
         ],
-        "summary": "Releases a lease."
+        "summary": "Releases a lease, discarding whatever was written under it and not committed."
       }
     },
     "/shares/{share}/leases/{lease}/renew": {
@@ -5495,7 +5633,8 @@
         "summary": "Lists a page of a directory's children."
       },
       "post": {
-        "operationId": "create_directory",
+        "description": "Never replaces an entry: a name already taken is refused. A file is then\nwritten by ranges under an exclusive lease. Creating is refused while\nanother user's live exclusive lease covers the directory.",
+        "operationId": "create_child",
         "parameters": [
           {
             "description": "The share's configured name.",
@@ -5520,7 +5659,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/NewDirectory"
+                "$ref": "#/components/schemas/NewChild"
               }
             }
           },
@@ -5535,7 +5674,7 @@
                 }
               }
             },
-            "description": "the directory was created",
+            "description": "the entry was created",
             "headers": {
               "Cache-Control": {
                 "content": {
@@ -5647,7 +5786,7 @@
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"
@@ -5670,7 +5809,7 @@
             "AccessToken": []
           }
         ],
-        "summary": "Creates a directory in a directory."
+        "summary": "Creates a file, empty, or a directory in a directory, and gives its ID."
       }
     },
     "/shares/{share}/nodes/{id}/children/{name}": {
@@ -5750,6 +5889,98 @@
           }
         ],
         "summary": "Looks up one child of a directory by its name, and gives its ID."
+      }
+    },
+    "/shares/{share}/nodes/{id}/commit": {
+      "post": {
+        "description": "The ranges stated must be exactly the ranges acknowledged. Compare the\nversion answered with what the client holds before trusting its copy.\nThe lease stays live for further writes; its journal is emptied.",
+        "operationId": "commit_write",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The node's ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/NodeStatus200"
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_d4bd8cbf"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_85ed95ab"
+          },
+          "410": {
+            "$ref": "#/components/responses/ProblemStatus410"
+          },
+          "412": {
+            "$ref": "#/components/responses/StaleVersionProblemStatus412"
+          },
+          "413": {
+            "$ref": "#/components/responses/ProblemStatus413_18313090"
+          },
+          "415": {
+            "$ref": "#/components/responses/ProblemStatus415"
+          },
+          "422": {
+            "$ref": "#/components/responses/ProblemStatus422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Commits a write: applies the ranges acknowledged under the lease to the file, sets its size, and gives the file's new version."
       }
     },
     "/shares/{share}/nodes/{id}/content": {
@@ -5882,6 +6113,276 @@
           }
         ],
         "summary": "Reads a file's contents."
+      },
+      "put": {
+        "description": "The lease, its fencing token, the file's version and the range are\nchecked before any of the body is read. The body must be exactly\n`length` bytes. The file itself is not changed until the write is\ncommitted. Ranges under one lease are written one at a time.",
+        "operationId": "write_range",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The node's ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The exclusive lease's ID.",
+            "in": "query",
+            "name": "lease",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The lease's fencing token.",
+            "in": "query",
+            "name": "fencing_token",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The file's version the write applies to, as the node describes it.",
+            "in": "query",
+            "name": "base_version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Where in the file the range starts.",
+            "in": "query",
+            "name": "offset",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many bytes the range holds: exactly as many as the body.",
+            "in": "query",
+            "name": "length",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 1.0,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/WriteProgressStatus200"
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_d4bd8cbf"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_85ed95ab"
+          },
+          "410": {
+            "$ref": "#/components/responses/ProblemStatus410"
+          },
+          "412": {
+            "$ref": "#/components/responses/StaleVersionProblemStatus412"
+          },
+          "413": {
+            "$ref": "#/components/responses/ProblemStatus413_18313090"
+          },
+          "415": {
+            "$ref": "#/components/responses/ProblemStatus415"
+          },
+          "422": {
+            "$ref": "#/components/responses/ProblemStatus422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Writes one range of a file into the lease's write journal."
+      }
+    },
+    "/shares/{share}/nodes/{id}/journal": {
+      "get": {
+        "operationId": "get_journal",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The node's ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The exclusive lease's ID.",
+            "in": "query",
+            "name": "lease",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The lease's fencing token.",
+            "in": "query",
+            "name": "fencing_token",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/WriteProgressStatus200"
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_d4bd8cbf"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_85ed95ab"
+          },
+          "410": {
+            "$ref": "#/components/responses/ProblemStatus410"
+          },
+          "412": {
+            "$ref": "#/components/responses/StaleVersionProblemStatus412"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "limit": {
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "limit"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Range too large",
+            "headers": {
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Tells which ranges of a write the server acknowledged under a lease, so a client interrupted mid-write sends only the rest."
       }
     },
     "/shares/{share}/nodes/{id}/leases": {
@@ -6039,7 +6540,7 @@
             "$ref": "#/components/responses/ProblemStatus410"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"
@@ -6128,7 +6629,7 @@
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"
@@ -6453,7 +6954,7 @@
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
           },
           "413": {
-            "$ref": "#/components/responses/ProblemStatus413"
+            "$ref": "#/components/responses/ProblemStatus413_dd805de7"
           },
           "415": {
             "$ref": "#/components/responses/ProblemStatus415"

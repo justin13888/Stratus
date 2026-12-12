@@ -1,9 +1,9 @@
-//! Changing a share's tree by node ID: creating directories, and moving or
-//! renaming entries (#8).
+//! Changing a share's tree by node ID: creating entries (served by
+//! `writes::create_child`), and moving or renaming them (#8).
 //!
 //! Every change needs `write` on the share and never replaces anything: a
 //! name already taken where it would put an entry is refused, atomically,
-//! by the filesystem (`RENAME_NOREPLACE`, `mkdirat`). An entry is moved only
+//! by the filesystem (`RENAME_NOREPLACE`, `O_EXCL`, `mkdirat`). An entry is moved only
 //! within its share, and only within one filesystem: the share's volume.
 //!
 //! A change runs as an exclusive subtree lease its caller takes and releases
@@ -70,13 +70,6 @@ pub enum TreeError {
     Node(NodeError),
 }
 
-/// What creating a directory takes.
-#[derive(Debug, Schema, Deserialize)]
-pub struct NewDirectory {
-    /// The new directory's name: one name the name policy accepts.
-    pub name: String,
-}
-
 /// What moving or renaming an entry takes.
 #[derive(Debug, Schema, Deserialize)]
 pub struct Destination {
@@ -85,40 +78,6 @@ pub struct Destination {
     pub parent: String,
     /// Its name there: one name the name policy accepts.
     pub name: String,
-}
-
-/// What creating a directory answers with.
-#[derive(Reply)]
-pub enum DirectoryCreated {
-    /// The directory was created.
-    #[reply(status = 201, description = "the directory was created")]
-    Created(Node),
-}
-
-/// Creates a directory in a directory.
-#[kynos::post("/shares/{share}/nodes/{id}/children")]
-pub async fn create_directory(
-    Auth(caller): Auth<AccessToken>,
-    Inject(state): Inject<LocalShares>,
-    Path(node): Path<NodePath>,
-    Json(request): Json<NewDirectory>,
-) -> Result<DirectoryCreated, TreeError> {
-    let result = async {
-        let share = Share::authorize_for(&state, &caller.user, &node.share, Access::Write).await?;
-        let parent = parse_id(&node.id)?;
-        let name = checked_name(&request.name)?;
-        let leases = state.leases.clone();
-        let holder = caller.user.id;
-        let created = blocking(move || share.mkdir(&leases, holder, parent, name)).await?;
-        info!(
-            "User {:?} created directory {} in share '{}'",
-            caller.user.username, created.id, node.share
-        );
-        Ok::<_, TreeError>(created)
-    }
-    .await;
-    record_share_request(&state, &node.share, 0, result.is_ok());
-    result.map(DirectoryCreated::Created)
 }
 
 /// Moves or renames an entry, keeping its ID.
@@ -318,13 +277,13 @@ impl Share {
         }
     }
 
-    /// Create the directory `name` in the directory `parent`.
-    fn mkdir(
+    /// Create the entry `name`, of `kind` (a file, empty, or a directory), in
+    /// the directory `parent`. `writes::create_child` serves it.
+    pub(super) fn create(
         &self,
         leases: &Leases,
         holder: i64,
-        parent: NodeId,
-        name: Vec<u8>,
+        (parent, name, kind): (NodeId, Vec<u8>, Kind),
     ) -> Result<Node, TreeError> {
         let root = self.open_root()?;
         self.change(|tx| {
@@ -332,7 +291,8 @@ impl Share {
             leases
                 .check_change_in(tx, &self.key, holder, (&[], &[parent]))?
                 .map_err(refused)?;
-            root.mkdir(&names, &name).map_err(|e| self.failed(&e))?;
+            root.create(&names, &name, kind)
+                .map_err(|e| self.failed(&e))?;
             // An ID left indexed under the name named an entry gone before
             // this one was made: it is not this directory's.
             if let Some(stale) = index::find_child(tx, parent, &name)? {
@@ -431,7 +391,7 @@ mod tests {
         }
         let shares = HashMap::from([("s".to_string(), share_at(dir))]);
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         (TestClient::new(router.build(app).unwrap()), tokens)
     }
 
@@ -460,7 +420,7 @@ mod tests {
         client
             .post(&format!("/shares/s/nodes/{parent}/children"))
             .bearer(token)
-            .json(&json!({ "name": name }))
+            .json(&json!({ "name": name, "kind": "directory" }))
             .send()
             .await
     }

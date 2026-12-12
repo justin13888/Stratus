@@ -222,7 +222,8 @@ pub async fn renew_lease(
     result.map(|grant| Json(grant.into()))
 }
 
-/// Releases a lease.
+/// Releases a lease, discarding whatever was written under it and not
+/// committed.
 #[kynos::delete("/shares/{share}/leases/{lease}")]
 pub async fn release_lease(
     Auth(caller): Auth<AccessToken>,
@@ -233,9 +234,13 @@ pub async fn release_lease(
         let share = Share::authorize(&state, &caller.user, &path.share).await?;
         let id: LeaseId = path.lease.parse().map_err(|_| LeaseError::BadId)?;
         let holder = caller.user.id;
-        let leases = state.leases.clone();
+        let (leases, journals) = (state.leases.clone(), state.journals.clone());
         blocking(move || match leases.release(&share.key, id, holder)? {
-            Ok(()) => Ok(NoContent),
+            Ok(()) => {
+                // What was written under it and not committed goes with it.
+                journals.discard(id);
+                Ok(NoContent)
+            }
             Err(Refusal::Gone) => Err(LeaseError::Expired),
             Err(refusal) => Err(unexpected(refusal)),
         })
@@ -286,7 +291,7 @@ mod tests {
         let store = auth.store().clone();
         let shares = HashMap::from([("s".to_string(), share_at(dir))]);
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         (TestClient::new(router.build(app).unwrap()), tokens, store)
     }
 

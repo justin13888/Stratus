@@ -17,12 +17,17 @@
 //!
 //! Every response describing an entry carries the share's epoch and the
 //! entry's version, which changes whenever its contents or metadata do.
+//!
+//! Entries are created, and files written, through `writes`; directories are
+//! made and entries moved through `tree`, and deleted into the trash through
+//! `trash`.
 
 pub mod feed;
 pub mod index;
 pub mod leases;
 pub mod trash;
 pub mod tree;
+pub mod writes;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -301,6 +306,8 @@ struct Share {
     path: PathBuf,
     /// The root of the share's volume, whose reserved folder holds its trash.
     volume: PathBuf,
+    /// Where the share's write journals are kept.
+    journals: PathBuf,
     store: Arc<Store>,
 }
 
@@ -346,6 +353,7 @@ impl Share {
             key: index_key(state, name, &share.path),
             path: share.path,
             volume: share.volume,
+            journals: share.journals,
             store: state.store.clone(),
         })
     }
@@ -599,7 +607,7 @@ mod tests {
             .unwrap();
         }
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         TestClient::new(router.build(app).unwrap())
             .with_default_header("authorization", &format!("Bearer {token}"))
     }
@@ -940,17 +948,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shares = HashMap::from([(
             config::HOME_SHARE.to_string(),
-            config::Share {
-                path: dir.path().to_path_buf(),
-                homes: true,
-                volume: dir.path().to_path_buf(),
-            },
+            crate::test_utils::homes_at(dir.path()),
         )]);
         let auth = crate::auth::testing::service(None, None);
         let alice = auth.sign_in_as("alice", &[]);
         let bob = auth.sign_in_as("bob", &[]);
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
-        let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
+        let router = crate::router(&MiddlewareConfig::default()).unwrap();
         let client = TestClient::new(router.build(app).unwrap());
         let get_as = |token: &str, uri: String| {
             let request = client.get(&uri).bearer(token);

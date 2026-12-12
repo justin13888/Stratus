@@ -5,6 +5,7 @@ use crate::config::Share;
 use crate::db::Store;
 use crate::leases::Leases;
 use crate::shares::nodes::feed::Feeds;
+use crate::shares::nodes::writes::Journals;
 use crate::vfs::Vfs;
 
 #[derive(Clone)]
@@ -18,6 +19,11 @@ pub struct ShareState<V: Vfs> {
     /// The leases on the shares' entries, which last only as long as this
     /// state does.
     pub leases: Leases,
+    /// The write journals of the live exclusive leases.
+    pub journals: Journals,
+    /// The largest range, in bytes, one write may carry: the configured
+    /// `max_request_size`, its default until the server sets it.
+    pub max_range: u64,
 }
 
 impl<V: Vfs> ShareState<V> {
@@ -27,6 +33,8 @@ impl<V: Vfs> ShareState<V> {
             shares: Arc::new(shares),
             vfs,
             leases: Leases::new(store.clone()),
+            journals: Journals::default(),
+            max_range: crate::config::NetworkConfig::default().max_request_size,
             store,
         }
     }
