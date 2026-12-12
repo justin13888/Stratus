@@ -6,7 +6,8 @@
 //! a directory covers its whole subtree, for moving, renaming or deleting it:
 //! it is refused while anything inside holds an exclusive lease, and while it
 //! is live nothing inside can take one. Shared leases inside it are left
-//! alone; an open file survives its directory being moved.
+//! alone; an open file survives its directory being moved. The share's root
+//! takes no exclusive lease: it cannot be moved, renamed or deleted.
 //!
 //! A lease lives for [`DEFAULT_TTL`] after it was granted or last renewed, and
 //! is void once that passes. Every lease names the process that granted it,
@@ -131,6 +132,11 @@ pub enum Refusal {
     /// The entry is not indexed in the share.
     #[error("the node ID is unknown in the share")]
     StaleNode,
+    /// An exclusive lease was asked for on the share's root, which cannot be
+    /// moved, renamed or deleted, so no operation needs one; it would only
+    /// hold back every other exclusive lease in the share.
+    #[error("the share's root takes no exclusive lease")]
+    Root,
 }
 
 /// A monotonic clock, in milliseconds since some fixed point of the process.
@@ -228,6 +234,9 @@ impl Leases {
             let Some(ancestors) = index::ancestors(tx, share, node)? else {
                 return Ok(Err(Refusal::StaleNode));
             };
+            if mode == Mode::Exclusive && ancestors.is_empty() {
+                return Ok(Err(Refusal::Root));
+            }
             for lease in self.live(tx, share, now)? {
                 if self.conflicts(tx, share, (node, mode, &ancestors), &lease)? {
                     return Ok(Err(Refusal::Conflict));
@@ -554,19 +563,27 @@ mod tests {
         let writer = fx.grant(fx.f, 1, Mode::Exclusive);
         // Nothing around a writer can be moved.
         assert_eq!(fx.refused(fx.d, 2, Mode::Exclusive), Refusal::Conflict);
-        assert_eq!(fx.refused(fx.root, 2, Mode::Exclusive), Refusal::Conflict);
         fx.leases.release("s", writer.id, 1).unwrap().unwrap();
 
         // Readers inside do not hold a move back.
         let reader = fx.grant(fx.f, 2, Mode::Shared);
         let mv = fx.grant(fx.d, 1, Mode::Exclusive);
         assert_eq!(fx.refused(fx.f, 2, Mode::Exclusive), Refusal::Conflict);
-        assert_eq!(fx.refused(fx.root, 2, Mode::Exclusive), Refusal::Conflict);
         // Outside the subtree is free.
         fx.grant(fx.g, 2, Mode::Exclusive);
         fx.leases.release("s", mv.id, 1).unwrap().unwrap();
         fx.leases.release("s", reader.id, 2).unwrap().unwrap();
         fx.grant(fx.f, 2, Mode::Exclusive);
+    }
+
+    #[test]
+    fn test_the_root_takes_no_exclusive_lease() {
+        let fx = Fixture::new();
+        // Refused on an empty share, so nothing else explains it.
+        assert_eq!(fx.refused(fx.root, 1, Mode::Exclusive), Refusal::Root);
+        // Nor does it hold back a lease anywhere else.
+        fx.grant(fx.d, 1, Mode::Exclusive);
+        fx.grant(fx.g, 2, Mode::Exclusive);
     }
 
     #[test]

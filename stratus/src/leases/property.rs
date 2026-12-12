@@ -220,6 +220,10 @@ impl Model {
                     .leases
                     .acquire(SHARE, self.ids[node], holder(client), mode)
                     .unwrap();
+                if mode == Mode::Exclusive && PARENTS[node].is_none() {
+                    assert_eq!(got, Err(Refusal::Root));
+                    return;
+                }
                 if blocked {
                     assert_eq!(got, Err(Refusal::Conflict), "{mode:?} on {node}");
                     return;

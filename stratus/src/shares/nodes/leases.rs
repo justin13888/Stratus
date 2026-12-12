@@ -61,7 +61,8 @@ pub enum LeaseError {
 pub struct LeaseRequest {
     /// `shared` to read a file, alongside other readers; `exclusive` to
     /// write a file, or to move, rename or delete a directory and everything
-    /// in it, alone. A directory takes only exclusive leases.
+    /// in it, alone. A directory takes only exclusive leases, and the share's
+    /// root takes none.
     pub mode: Mode,
 }
 
@@ -155,6 +156,10 @@ pub async fn acquire_lease(
             match leases.acquire(&share.key, id, holder, mode)? {
                 Ok(grant) => Ok(grant),
                 Err(Refusal::Conflict) => Err(LeaseError::Conflict),
+                Err(Refusal::Root) => Err(ShareError::WrongKind(
+                    "the share's root cannot be moved, renamed or deleted, so it takes no lease",
+                )
+                .into()),
                 Err(Refusal::StaleNode) => Err(NodeError::Stale {
                     epoch: share.epoch()?,
                 }
@@ -425,6 +430,19 @@ mod tests {
         let shared = acquire(&client, alice, &d, "shared").await;
         shared.assert_status(StatusCode::CONFLICT);
         assert_eq!(shared.json_at::<String>("/title"), "Wrong kind of entry");
+
+        // The root cannot be moved, so it takes no lease.
+        let root: String = client
+            .get("/shares/s/root")
+            .bearer(alice)
+            .send()
+            .await
+            .json_at("/id");
+        for mode in ["shared", "exclusive"] {
+            let refused = acquire(&client, alice, &root, mode).await;
+            refused.assert_status(StatusCode::CONFLICT);
+            assert_eq!(refused.json_at::<String>("/title"), "Wrong kind of entry");
+        }
 
         acquire(&client, alice, &f, "exclusive")
             .await

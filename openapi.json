@@ -1910,7 +1910,7 @@
         "properties": {
           "mode": {
             "$ref": "#/components/schemas/Mode",
-            "description": "`shared` to read a file, alongside other readers; `exclusive` to\nwrite a file, or to move, rename or delete a directory and everything\nin it, alone. A directory takes only exclusive leases."
+            "description": "`shared` to read a file, alongside other readers; `exclusive` to\nwrite a file, or to move, rename or delete a directory and everything\nin it, alone. A directory takes only exclusive leases, and the share's\nroot takes none."
           }
         },
         "required": [
