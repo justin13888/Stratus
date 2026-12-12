@@ -165,8 +165,9 @@ client_id = "stratus"
 #   root, and never `.stratus`, which is reserved for server state.
 # - Symlinks inside a share are never served.
 #
-# Who may use a share is not configured here: grants are kept in the database.
-# Until grants are implemented, every signed-in user may read and write every share.
+# Who may use a share is not configured here: grants are kept in the database
+# and managed through the API and `stratus grants`. A share with no grants is
+# reachable by nobody but an administrator.
 
 [volumes.local]
 # Where the volume is mounted on the server

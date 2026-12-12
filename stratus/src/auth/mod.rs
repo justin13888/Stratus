@@ -84,8 +84,14 @@ impl AuthService {
         }))
     }
 
-    fn now(&self) -> i64 {
+    /// Seconds since the Unix epoch, by the service's clock.
+    pub fn now(&self) -> i64 {
         (self.0.clock)()
+    }
+
+    /// The state store sessions are kept in.
+    pub fn store(&self) -> &Arc<Store> {
+        &self.0.store
     }
 
     fn oidc(&self) -> Result<&Oidc, AuthError> {
