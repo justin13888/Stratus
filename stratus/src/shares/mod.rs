@@ -3,7 +3,8 @@
 //! A share-relative path travels as one path parameter, so a `/` inside it is
 //! sent as `%2F`: kynos routes no catch-all, and one parameter is a path
 //! template the API document can state truthfully. The file API addressed by
-//! node IDs (#19) replaces these endpoints.
+//! node IDs (`nodes`, #19) serves reads without paths; these path endpoints
+//! stay until writes move onto node IDs too.
 
 pub use directory::Listing;
 pub use file::AnyMedia;
@@ -28,6 +29,7 @@ pub mod authz;
 mod directory;
 mod file;
 pub mod grants;
+pub mod nodes;
 mod state;
 
 pub use grants::{list_grants, revoke_grant, set_grant};

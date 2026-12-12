@@ -1,11 +1,13 @@
 //! The server's state store: one SQLite database owned by this process.
 //!
 //! It holds users, groups, grants, sessions, leases and fencing counters,
-//! trash records, and E2EE key envelopes; never file contents and never a
-//! copy of the tree. The database runs in WAL mode with `synchronous=FULL`,
-//! so a committed transaction survives a crash or power loss. Every table but
-//! leases records something held nowhere else (the first migration says why
-//! for each), so the snapshots below are the store's only backup.
+//! trash records, E2EE key envelopes, and the node index that gives each
+//! entry a client has reached an ID (`shares::nodes`); never file contents,
+//! and of the tree only the names and parents of indexed entries. The
+//! database runs in WAL mode with `synchronous=FULL`, so a committed
+//! transaction survives a crash or power loss. Every table but leases and the
+//! node index records something held nowhere else (the first migration says
+//! why for each), so the snapshots below are the store's only backup.
 //!
 //! The schema is a numbered list of migrations, [`MIGRATIONS`]. SQLite's
 //! `user_version` records how many have been applied, and [`Store::open`]
@@ -46,6 +48,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_sessions.sql"),
     include_str!("migrations/0003_grants.sql"),
+    include_str!("migrations/0004_nodes.sql"),
 ];
 
 /// Why the state store could not do what was asked.
@@ -254,6 +257,8 @@ mod tests {
         "leases",
         "trash",
         "e2ee_envelopes",
+        "nodes",
+        "node_epochs",
     ];
 
     fn latest() -> u32 {

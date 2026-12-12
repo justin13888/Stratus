@@ -1,13 +1,13 @@
 use std::io;
 use std::path::Path;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use kynos::http::etag::ETag;
 use kynos::http::media::MediaRanges;
 use kynos::response::range::served::{Conditions, Delivery, Served};
 use kynos::response::range::source::ByteSource;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::Mutex;
 use tracing::warn;
 
@@ -32,7 +32,7 @@ struct OpenFile<F> {
     len: u64,
 }
 
-impl<F: VfsFile + 'static> ByteSource for OpenFile<F> {
+impl<F: AsyncRead + AsyncSeek + Unpin + Send + 'static> ByteSource for OpenFile<F> {
     type Error = io::Error;
 
     async fn complete_length(&self) -> io::Result<u64> {
@@ -73,34 +73,49 @@ pub async fn serve_file<V: Vfs>(
     })?;
     let modified = vfs.metadata(file_path).await.ok().and_then(|m| m.modified);
 
-    let content_type = mime_guess::from_path(file_path)
-        .first_or_octet_stream()
-        .to_string();
     let filename = vfs
         .file_name(file_path)
         .unwrap_or_else(|| "download".to_string());
-
-    let mut served = Served::<_, AnyMedia>::new(OpenFile {
-        file: Mutex::new(file),
-        len,
-    })
-    .inline(filename);
-    if let Some(modified) = modified {
+    let etag = modified.map(|modified| {
         let nanos = modified
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        served = served
-            .etag(ETag::strong(format!("{nanos:x}-{len:x}")))
-            .last_modified(modified);
-    }
+        ETag::strong(format!("{nanos:x}-{len:x}"))
+    });
 
-    served
-        .content_type(content_type)
-        .deliver(conditions)
+    deliver(file, len, &filename, etag, modified, conditions)
         .await
         .map_err(|e| {
             warn!("Failed to read file {:?}: {}", file_path, e);
             ShareError::Internal
         })
+}
+
+/// Deliver the opened `file`, `len` bytes long, as `filename`, its type
+/// guessed from that name, honouring `Range` and the conditional request
+/// fields against `etag` and `modified`.
+pub async fn deliver<F: AsyncRead + AsyncSeek + Unpin + Send + 'static>(
+    file: F,
+    len: u64,
+    filename: &str,
+    etag: Option<ETag>,
+    modified: Option<SystemTime>,
+    conditions: &Conditions,
+) -> io::Result<Delivery<AnyMedia>> {
+    let content_type = mime_guess::from_path(filename)
+        .first_or_octet_stream()
+        .to_string();
+    let mut served = Served::<_, AnyMedia>::new(OpenFile {
+        file: Mutex::new(file),
+        len,
+    })
+    .inline(filename.to_string());
+    if let Some(etag) = etag {
+        served = served.etag(etag);
+    }
+    if let Some(modified) = modified {
+        served = served.last_modified(modified);
+    }
+    served.content_type(content_type).deliver(conditions).await
 }
