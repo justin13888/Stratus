@@ -6,9 +6,9 @@ pub mod rate_limit;
 mod user;
 mod watcher;
 
-pub use middleware::{AuthMiddleware, get_authenticated_user};
 #[cfg(test)]
 pub use middleware::AuthenticatedUser;
+pub use middleware::{AuthMiddleware, get_authenticated_user};
 pub use mtls::PeerCertificate;
 pub use provider::AuthProvider;
 pub use rate_limit::AuthRateLimiter;
@@ -16,11 +16,7 @@ use tracing::{info, warn};
 pub use user::User;
 
 use crate::{
-    auth::{
-        basic::BasicAuthProvider,
-        mtls::MtlsAuthProvider,
-        user::ReloadableUserStore,
-    },
+    auth::{basic::BasicAuthProvider, mtls::MtlsAuthProvider, user::ReloadableUserStore},
     config::{AuthMethod, SecurityConfig},
     errors::AuthError,
 };
@@ -100,8 +96,7 @@ pub fn create_auth_provider(
                 );
             }
 
-            let provider =
-                MtlsAuthProvider::new(user_store, security_config.mtls_user_mapping);
+            let provider = MtlsAuthProvider::new(user_store, security_config.mtls_user_mapping);
 
             Ok(Arc::new(provider))
         }

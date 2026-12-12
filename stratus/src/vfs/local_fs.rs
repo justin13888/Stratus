@@ -84,7 +84,9 @@ impl Vfs for LocalFs {
     type File = LocalFile;
 
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf, VfsError> {
-        fs::canonicalize(path).await.map_err(|e| map_io_err(e, path))
+        fs::canonicalize(path)
+            .await
+            .map_err(|e| map_io_err(e, path))
     }
 
     async fn metadata(&self, path: &Path) -> Result<VfsMetadata, VfsError> {
@@ -180,9 +182,7 @@ impl Vfs for LocalFs {
     }
 
     async fn remove_file(&self, path: &Path) -> Result<(), VfsError> {
-        fs::remove_file(path)
-            .await
-            .map_err(|e| map_io_err(e, path))
+        fs::remove_file(path).await.map_err(|e| map_io_err(e, path))
     }
 
     async fn remove_dir_all(&self, path: &Path) -> Result<(), VfsError> {

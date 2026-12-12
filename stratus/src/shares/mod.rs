@@ -327,7 +327,10 @@ pub async fn upload_file<V: Vfs>(
         None => return (StatusCode::BAD_REQUEST, "Invalid path").into_response(),
     };
     if let Err(e) = state.vfs.create_dir_all(&parent).await {
-        warn!("Failed to create parent directories for {:?}: {}", target, e);
+        warn!(
+            "Failed to create parent directories for {:?}: {}",
+            target, e
+        );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to create parent directory",
@@ -506,7 +509,10 @@ mod tests {
     use crate::test_utils::ShareConfigBuilder;
     use crate::vfs::backend::LocalFs;
 
-    fn make_router(shares: HashMap<String, crate::config::ShareConfig>, cache_dir: std::path::PathBuf) -> Router {
+    fn make_router(
+        shares: HashMap<String, crate::config::ShareConfig>,
+        cache_dir: std::path::PathBuf,
+    ) -> Router {
         let vfs = LocalFs::new();
         let state = ShareState::new(shares, cache_dir, vfs);
         Router::new()
@@ -523,7 +529,9 @@ mod tests {
     async fn test_serve_share_not_found() {
         let cache = tempfile::tempdir().unwrap();
         let router = make_router(HashMap::new(), cache.path().to_path_buf());
-        let req = Request::get("/shares/noexist/file.txt").body(Body::empty()).unwrap();
+        let req = Request::get("/shares/noexist/file.txt")
+            .body(Body::empty())
+            .unwrap();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
@@ -538,7 +546,9 @@ mod tests {
             ShareConfigBuilder::new(dir.path()).enabled(false).build(),
         );
         let router = make_router(shares, cache.path().to_path_buf());
-        let req = Request::get("/shares/myshare/").body(Body::empty()).unwrap();
+        let req = Request::get("/shares/myshare/")
+            .body(Body::empty())
+            .unwrap();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
@@ -554,7 +564,9 @@ mod tests {
             ShareConfigBuilder::new(dir.path()).guest_ok(true).build(),
         );
         let router = make_router(shares, cache.path().to_path_buf());
-        let req = Request::get("/shares/pub/hello.txt").body(Body::empty()).unwrap();
+        let req = Request::get("/shares/pub/hello.txt")
+            .body(Body::empty())
+            .unwrap();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
@@ -569,7 +581,9 @@ mod tests {
             ShareConfigBuilder::new(dir.path()).guest_ok(false).build(),
         );
         let router = make_router(shares, cache.path().to_path_buf());
-        let req = Request::get("/shares/private/").body(Body::empty()).unwrap();
+        let req = Request::get("/shares/private/")
+            .body(Body::empty())
+            .unwrap();
         let resp = router.oneshot(req).await.unwrap();
         // No user in extensions, guest_ok=false → Forbidden (no auth middleware in test stack)
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -592,7 +606,8 @@ mod tests {
         let mut req = Request::get("/shares/restricted/secret.txt")
             .body(Body::empty())
             .unwrap();
-        req.extensions_mut().insert(AuthenticatedUser(User::new("alice".to_string())));
+        req.extensions_mut()
+            .insert(AuthenticatedUser(User::new("alice".to_string())));
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
@@ -641,7 +656,10 @@ mod tests {
         let ct = resp.headers()[axum::http::header::CONTENT_TYPE]
             .to_str()
             .unwrap();
-        assert!(ct.contains("text/html"), "expected HTML directory listing, got {ct}");
+        assert!(
+            ct.contains("text/html"),
+            "expected HTML directory listing, got {ct}"
+        );
     }
 
     // ---- Upload (PUT) tests ----
@@ -666,7 +684,10 @@ mod tests {
             .insert(AuthenticatedUser(User::new("alice".to_string())));
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
-        assert_eq!(std::fs::read(dir.path().join("new_file.txt")).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(dir.path().join("new_file.txt")).unwrap(),
+            b"hello"
+        );
     }
 
     #[tokio::test]

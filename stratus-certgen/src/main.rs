@@ -151,15 +151,12 @@ fn generate_ca(args: CaArgs) -> Result<()> {
 /// Generate a client certificate signed by an existing CA
 fn generate_client(args: ClientArgs) -> Result<()> {
     // Load CA cert and key
-    let ca_cert_pem =
-        fs::read_to_string(&args.ca_cert).wrap_err_with(|| {
-            format!("Failed to read CA certificate: {}", args.ca_cert.display())
-        })?;
+    let ca_cert_pem = fs::read_to_string(&args.ca_cert)
+        .wrap_err_with(|| format!("Failed to read CA certificate: {}", args.ca_cert.display()))?;
     let ca_key_pem = fs::read_to_string(&args.ca_key)
         .wrap_err_with(|| format!("Failed to read CA key: {}", args.ca_key.display()))?;
 
-    let ca_key =
-        KeyPair::from_pem(&ca_key_pem).wrap_err("Failed to parse CA private key")?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem).wrap_err("Failed to parse CA private key")?;
 
     // Reconstruct the CA Certificate object for signing
     let ca_params = CertificateParams::from_ca_cert_pem(&ca_cert_pem)
@@ -218,30 +215,21 @@ fn set_validity(params: &mut CertificateParams, days: u32) {
     let now = time::OffsetDateTime::now_utc();
     let expiry = now + time::Duration::days(days as i64);
 
-    params.not_before = rcgen::date_time_ymd(
-        now.year(),
-        now.month() as u8,
-        now.day(),
-    );
-    params.not_after = date_time_ymd(
-        expiry.year(),
-        expiry.month() as u8,
-        expiry.day(),
-    );
+    params.not_before = rcgen::date_time_ymd(now.year(), now.month() as u8, now.day());
+    params.not_after = date_time_ymd(expiry.year(), expiry.month() as u8, expiry.day());
 }
 
 /// Write PEM content to a file, creating parent directories as needed
 fn write_pem(path: &PathBuf, pem: &str, description: &str) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).wrap_err_with(|| {
-            format!("Failed to create directory for {}: {}", description, parent.display())
+            format!(
+                "Failed to create directory for {}: {}",
+                description,
+                parent.display()
+            )
         })?;
     }
-    fs::write(path, pem).wrap_err_with(|| {
-        format!(
-            "Failed to write {} to {}",
-            description,
-            path.display()
-        )
-    })
+    fs::write(path, pem)
+        .wrap_err_with(|| format!("Failed to write {} to {}", description, path.display()))
 }

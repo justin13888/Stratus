@@ -196,9 +196,9 @@ async fn read_directory_entries<V: Vfs>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
     use crate::test_utils::ShareConfigBuilder;
     use crate::vfs::backend::LocalFs;
+    use axum::body::to_bytes;
 
     async fn body_text(resp: Response) -> String {
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -214,7 +214,13 @@ mod tests {
         let cfg = ShareConfigBuilder::new(dir.path()).build();
         let vfs = LocalFs::new();
         let resp = serve_directory_listing(
-            "share", "", dir.path(), &cfg, cache_dir.path(), dir.path(), &vfs,
+            "share",
+            "",
+            dir.path(),
+            &cfg,
+            cache_dir.path(),
+            dir.path(),
+            &vfs,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -229,10 +235,18 @@ mod tests {
         let cache_dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".hidden"), "secret").unwrap();
         std::fs::write(dir.path().join("visible.txt"), "public").unwrap();
-        let cfg = ShareConfigBuilder::new(dir.path()).hide_dot_files(true).build();
+        let cfg = ShareConfigBuilder::new(dir.path())
+            .hide_dot_files(true)
+            .build();
         let vfs = LocalFs::new();
         let resp = serve_directory_listing(
-            "share", "", dir.path(), &cfg, cache_dir.path(), dir.path(), &vfs,
+            "share",
+            "",
+            dir.path(),
+            &cfg,
+            cache_dir.path(),
+            dir.path(),
+            &vfs,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -252,13 +266,22 @@ mod tests {
             .build();
         let vfs = LocalFs::new();
         let resp = serve_directory_listing(
-            "share", "", dir.path(), &cfg, cache_dir.path(), dir.path(), &vfs,
+            "share",
+            "",
+            dir.path(),
+            &cfg,
+            cache_dir.path(),
+            dir.path(),
+            &vfs,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_text(resp).await;
         assert!(body.contains("keep.txt"), "keep.txt should appear");
-        assert!(!body.contains("remove.tmp"), "remove.tmp should be excluded");
+        assert!(
+            !body.contains("remove.tmp"),
+            "remove.tmp should be excluded"
+        );
     }
 
     #[tokio::test]
@@ -270,7 +293,13 @@ mod tests {
         let cfg = ShareConfigBuilder::new(dir.path()).build();
         let vfs = LocalFs::new();
         let resp = serve_directory_listing(
-            "share", "", dir.path(), &cfg, cache_dir.path(), dir.path(), &vfs,
+            "share",
+            "",
+            dir.path(),
+            &cfg,
+            cache_dir.path(),
+            dir.path(),
+            &vfs,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);

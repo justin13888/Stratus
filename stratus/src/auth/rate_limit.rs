@@ -90,7 +90,8 @@ impl AuthRateLimiter {
 
         if failures >= self.config.lockout_threshold {
             // Compute how many lockout steps have been taken
-            let lockout_step = (failures - self.config.lockout_threshold) / self.config.lockout_threshold;
+            let lockout_step =
+                (failures - self.config.lockout_threshold) / self.config.lockout_threshold;
             let multiplier = self.config.backoff_multiplier.powi(lockout_step as i32);
             let lockout_duration =
                 Duration::from_secs_f64(self.config.initial_lockout.as_secs_f64() * multiplier)

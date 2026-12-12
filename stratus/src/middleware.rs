@@ -50,8 +50,8 @@ pub struct MiddlewareConfig {
 
     // Rate limiting
     pub rate_limiting_enabled: bool,
-    pub rate_limit: u32,         // requests per minute per IP
-    pub rate_limit_burst: u32,   // extra burst requests allowed
+    pub rate_limit: u32,       // requests per minute per IP
+    pub rate_limit_burst: u32, // extra burst requests allowed
     pub trust_proxy_headers: bool,
 
     // Network settings
@@ -302,54 +302,56 @@ fn apply_rate_limiting(app: Router, config: &MiddlewareConfig) -> Router {
     let limiter: Arc<DefaultKeyedRateLimiter<IpAddr>> = Arc::new(RateLimiter::keyed(quota));
     let trust_proxy = config.trust_proxy_headers;
 
-    app.layer(axum_middleware::from_fn(move |request: AxumRequest, next: axum::middleware::Next| {
-        let limiter = Arc::clone(&limiter);
-        async move {
-            // Extract client IP from ConnectInfo (populated by axum-server)
-            // or from X-Forwarded-For if trust_proxy_headers is enabled
-            let client_ip: Option<IpAddr> = if trust_proxy {
-                request
-                    .headers()
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
-                    .and_then(|s| s.trim().parse().ok())
-                    .or_else(|| {
-                        request
-                            .extensions()
-                            .get::<ConnectInfo<SocketAddr>>()
-                            .map(|ci| ci.0.ip())
-                    })
-            } else {
-                request
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ci| ci.0.ip())
-            };
+    app.layer(axum_middleware::from_fn(
+        move |request: AxumRequest, next: axum::middleware::Next| {
+            let limiter = Arc::clone(&limiter);
+            async move {
+                // Extract client IP from ConnectInfo (populated by axum-server)
+                // or from X-Forwarded-For if trust_proxy_headers is enabled
+                let client_ip: Option<IpAddr> = if trust_proxy {
+                    request
+                        .headers()
+                        .get("x-forwarded-for")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.split(',').next())
+                        .and_then(|s| s.trim().parse().ok())
+                        .or_else(|| {
+                            request
+                                .extensions()
+                                .get::<ConnectInfo<SocketAddr>>()
+                                .map(|ci| ci.0.ip())
+                        })
+                } else {
+                    request
+                        .extensions()
+                        .get::<ConnectInfo<SocketAddr>>()
+                        .map(|ci| ci.0.ip())
+                };
 
-            if let Some(ip) = client_ip {
-                match limiter.check_key(&ip) {
-                    Ok(()) => {}
-                    Err(negative) => {
-                        let wait_time = negative.wait_time_from(QuantaClock::default().now());
-                        let retry_after = wait_time.as_secs().max(1).to_string();
-                        warn!(ip = %ip, "Rate limit exceeded");
-                        let mut response =
-                            Response::new(axum::body::Body::from("Too many requests"));
-                        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-                        if let Ok(hv) = HeaderValue::from_str(&retry_after) {
-                            response
-                                .headers_mut()
-                                .insert(axum::http::header::RETRY_AFTER, hv);
+                if let Some(ip) = client_ip {
+                    match limiter.check_key(&ip) {
+                        Ok(()) => {}
+                        Err(negative) => {
+                            let wait_time = negative.wait_time_from(QuantaClock::default().now());
+                            let retry_after = wait_time.as_secs().max(1).to_string();
+                            warn!(ip = %ip, "Rate limit exceeded");
+                            let mut response =
+                                Response::new(axum::body::Body::from("Too many requests"));
+                            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                            if let Ok(hv) = HeaderValue::from_str(&retry_after) {
+                                response
+                                    .headers_mut()
+                                    .insert(axum::http::header::RETRY_AFTER, hv);
+                            }
+                            return response;
                         }
-                        return response;
                     }
                 }
-            }
 
-            next.run(request).await
-        }
-    }))
+                next.run(request).await
+            }
+        },
+    ))
 }
 
 /// Apply authentication middleware
@@ -631,17 +633,17 @@ mod tests {
             headers.get("strict-transport-security").unwrap(),
             "max-age=31536000; includeSubDomains"
         );
-        assert_eq!(
-            headers.get("x-content-type-options").unwrap(),
-            "nosniff"
-        );
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
         assert!(headers.get("content-security-policy").is_some());
         assert_eq!(
             headers.get("referrer-policy").unwrap(),
             "strict-origin-when-cross-origin"
         );
-        assert_eq!(headers.get("permissions-policy").unwrap(), "camera=(), microphone=(), geolocation=()");
+        assert_eq!(
+            headers.get("permissions-policy").unwrap(),
+            "camera=(), microphone=(), geolocation=()"
+        );
         assert_eq!(headers.get("x-xss-protection").unwrap(), "0");
     }
 
@@ -656,7 +658,12 @@ mod tests {
             .unwrap();
 
         // HSTS should not be present when disabled
-        assert!(response.headers().get("strict-transport-security").is_none());
+        assert!(
+            response
+                .headers()
+                .get("strict-transport-security")
+                .is_none()
+        );
         // Other security headers still present
         assert!(response.headers().get("x-content-type-options").is_some());
     }
