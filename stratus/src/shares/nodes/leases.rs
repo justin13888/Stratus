@@ -264,29 +264,48 @@ mod tests {
         dir: &std::path::Path,
         grants: &[(&str, Access)],
     ) -> (TestClient<crate::App>, HashMap<String, String>) {
+        let (client, tokens, _) = server_with_store(dir, grants);
+        (client, tokens)
+    }
+
+    /// [`server`], and the state store its grants are kept in.
+    fn server_with_store(
+        dir: &std::path::Path,
+        grants: &[(&str, Access)],
+    ) -> (
+        TestClient<crate::App>,
+        HashMap<String, String>,
+        std::sync::Arc<crate::db::Store>,
+    ) {
         let auth = crate::auth::testing::service(None, None);
         let mut tokens = HashMap::new();
         for (user, level) in grants {
             tokens.insert(user.to_string(), auth.sign_in_as(user, &[]));
-            let target = authz::TargetName::parse(&format!("user:{user}")).unwrap();
-            authz::change_grants(auth.store(), |tx, audit| {
-                authz::set(
-                    tx,
-                    audit,
-                    &authz::Actor::Cli { uid: 0 },
-                    "s",
-                    &target,
-                    *level,
-                    0,
-                )
-            })
-            .unwrap()
-            .unwrap();
+            grant(auth.store(), user, *level);
         }
+        let store = auth.store().clone();
         let shares = HashMap::from([("s".to_string(), share_at(dir))]);
         let app = crate::App::new(&shares, crate::metrics::MetricsHandle::detached(), auth);
         let router = crate::router(&MiddlewareConfig::default(), 1024).unwrap();
-        (TestClient::new(router.build(app).unwrap()), tokens)
+        (TestClient::new(router.build(app).unwrap()), tokens, store)
+    }
+
+    /// Give `user` the access `level` to the share `s`.
+    fn grant(store: &crate::db::Store, user: &str, level: Access) {
+        let target = authz::TargetName::parse(&format!("user:{user}")).unwrap();
+        authz::change_grants(store, |tx, audit| {
+            authz::set(
+                tx,
+                audit,
+                &authz::Actor::Cli { uid: 0 },
+                "s",
+                &target,
+                level,
+                0,
+            )
+        })
+        .unwrap()
+        .unwrap();
     }
 
     /// The ID of the entry `name` in the share's root, as `token` sees it.
@@ -492,6 +511,40 @@ mod tests {
             StatusCode::CONFLICT,
             "urn:stratus:problem:lease-conflict",
         );
+        client.assert_conformance();
+    }
+
+    #[tokio::test]
+    async fn test_a_narrowed_grant_stops_an_exclusive_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "f").unwrap();
+        std::fs::write(dir.path().join("g.txt"), "g").unwrap();
+        let (client, tokens, store) = server_with_store(dir.path(), &[("alice", Access::Write)]);
+        let alice = &tokens["alice"];
+        let f = lookup(&client, alice, "f.txt").await;
+        let g = lookup(&client, alice, "g.txt").await;
+        let writer: String = acquire(&client, alice, &f, "exclusive")
+            .await
+            .json_at("/id");
+        let reader: String = acquire(&client, alice, &g, "shared").await.json_at("/id");
+        let renew = |lease: &str| {
+            client
+                .post(&format!("/shares/s/leases/{lease}/renew"))
+                .bearer(alice)
+                .send()
+        };
+        renew(&writer).await.assert_status(StatusCode::OK);
+
+        grant(&store, "alice", Access::Read);
+        renew(&writer).await.assert_status(StatusCode::FORBIDDEN);
+        // Reading still needs only read, and the lease may still be released.
+        renew(&reader).await.assert_status(StatusCode::OK);
+        client
+            .delete(&format!("/shares/s/leases/{writer}"))
+            .bearer(alice)
+            .send()
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
         client.assert_conformance();
     }
 
