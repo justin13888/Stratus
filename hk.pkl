@@ -40,9 +40,12 @@ hooks {
                 depends = "fmt-check"
                 check = "mise run clippy"
             }
-            // `cargo test` is off: from an empty target/ the whole hook took 240 s against a
-            // 3-minute budget, the test build alone 87 s and the tests 25 s. CI runs it on every
-            // push and pull request; run `mise run test` by hand before pushing a change to code.
+            // `cargo test` is off: from an empty target/ the whole hook with it took 240 s against
+            // a 3-minute budget, the test build alone 87 s and the tests 25 s. A later run on a
+            // quieter machine took 27 s for the hook as shipped and 82 s more for `mise run test`,
+            // so with the test the hook swings across the budget with load; without it, it took
+            // 27-44 s. CI runs it on every push and pull request; run `mise run test` by hand
+            // before pushing a change to code.
             // ["test"] {
             //     depends = "clippy"
             //     check = "mise run test"
