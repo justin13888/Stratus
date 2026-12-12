@@ -18,8 +18,8 @@ A share with no grant matching the caller is not theirs to see. Every operation 
 
 A grant gives one of three levels on a whole share. Each includes the ones before it:
 
-1. **read**: list directories and download files
-2. **write**: upload and delete files
+1. **read**: list directories, download files, and list the share's trash
+2. **write**: upload files, create directories, move, rename and delete entries (into the trash), and restore them from it
 3. **manage**: list, set and revoke the share's grants
 
 A caller holds the highest level any grant matching them gives. One who can see a share but lacks the level an operation needs is answered 403.

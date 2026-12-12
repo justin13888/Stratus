@@ -153,6 +153,15 @@ client_id = "stratus"
 # access_token_lifetime.
 # identity_max_age = 3600
 
+[trash]
+# Deleting a file or directory moves it into its volume's trash
+# (<volume>/.stratus/trash), from where it can be restored. A volume that is
+# not adopted has no trash, and nothing on it can be deleted.
+
+# How many days a deleted entry is kept before it is purged for good
+# (0 keeps the trash forever)
+# retention_days = 30
+
 # Volumes and shares
 #
 # A volume is a directory tree on the server, declared as [volumes.<name>].

@@ -159,14 +159,14 @@ pub(super) fn checked_name(name: &str) -> Result<Vec<u8>, ShareError> {
 }
 
 /// Why a change inside the state store's transaction stopped: the store
-/// failed, which rolls the transaction back, or the change was refused,
-/// which commits what the refusal found (an ID retired as stale).
-pub(super) enum Stop {
+/// failed, which rolls the transaction back, or the change was refused with
+/// `E`, which commits what the refusal found (an ID retired as stale).
+pub(super) enum Stop<E = TreeError> {
     Store(rusqlite::Error),
-    Refused(TreeError),
+    Refused(E),
 }
 
-impl From<rusqlite::Error> for Stop {
+impl<E> From<rusqlite::Error> for Stop<E> {
     fn from(e: rusqlite::Error) -> Self {
         Self::Store(e)
     }
@@ -203,10 +203,10 @@ pub(super) fn refused(refusal: Refusal) -> TreeError {
 
 impl Share {
     /// Run `f` in one transaction on the state store.
-    pub(super) fn change<T>(
+    pub(super) fn change<T, E: From<ShareError>>(
         &self,
-        f: impl FnOnce(&Transaction<'_>) -> Result<T, Stop>,
-    ) -> Result<T, TreeError> {
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, Stop<E>>,
+    ) -> Result<T, E> {
         let mut stopped = None;
         let done = self.store.transaction(|tx| match f(tx) {
             Ok(value) => Ok(Some(value)),

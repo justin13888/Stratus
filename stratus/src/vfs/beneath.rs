@@ -155,6 +155,29 @@ impl Root {
         rename_noreplace(&from_dir, from_name, &to_dir, name)
     }
 
+    /// Move the entry `from` leads to into `trash` as `name`, never replacing
+    /// anything there.
+    pub fn rename_into(&self, from: &[Vec<u8>], trash: &Trash, name: &[u8]) -> io::Result<()> {
+        check_component(name)?;
+        let (from_dir, from_name) = self.parent_of(from)?;
+        rename_noreplace(&from_dir, from_name, &trash.0, name)
+    }
+
+    /// Move the entry `name` of `trash` into the directory `to` leads to, as
+    /// `as_name`, never replacing anything already there.
+    pub fn rename_from(
+        &self,
+        trash: &Trash,
+        name: &[u8],
+        to: &[Vec<u8>],
+        as_name: &[u8],
+    ) -> io::Result<()> {
+        check_component(name)?;
+        check_component(as_name)?;
+        let to_dir = self.open_at(to, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        rename_noreplace(&trash.0, name, &to_dir, as_name)
+    }
+
     /// What the filesystem says of the entry `names` leads to.
     pub fn stat(&self, names: &[Vec<u8>]) -> io::Result<Meta> {
         let fd = self.open_at(names, OFlags::PATH)?;
@@ -263,6 +286,86 @@ fn rename_noreplace(
         OsStr::from_bytes(to_name),
         RenameFlags::NOREPLACE,
     )?;
+    Ok(())
+}
+
+/// What a volume's trash folder is called in its reserved folder.
+pub const TRASH_FOLDER: &str = "trash";
+
+/// A volume's trash folder (`<volume>/.stratus/trash`), opened. What is in
+/// it is kept as it was in the share: deleting an entry only renames it.
+#[derive(Debug)]
+pub struct Trash(OwnedFd);
+
+impl Trash {
+    /// Open the trash of the volume at `volume`, creating the trash folder
+    /// in the volume's reserved folder if it is missing. A volume with no
+    /// reserved folder is not adopted, and has no trash: `Ok(None)`. The
+    /// reserved folder is never created here, since it marks the volume
+    /// adopted.
+    pub fn open(volume: &Path) -> io::Result<Option<Self>> {
+        let root = Root::open(volume)?;
+        let reserved = [crate::config::RESERVED_FOLDER.as_bytes().to_vec()];
+        let reserved = match root.open_at(&reserved, OFlags::RDONLY | OFlags::DIRECTORY) {
+            Ok(fd) => fd,
+            Err(e) if is_gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match rustix::fs::mkdirat(&reserved, TRASH_FOLDER, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let trash = [TRASH_FOLDER.as_bytes().to_vec()];
+        open_beneath(&reserved, &trash, OFlags::RDONLY | OFlags::DIRECTORY).map(|fd| Some(Self(fd)))
+    }
+
+    /// What the filesystem says of the entry `name` of the trash.
+    pub fn stat(&self, name: &[u8]) -> io::Result<Meta> {
+        check_component(name)?;
+        let stat = rustix::fs::statat(&self.0, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(Meta::of(&stat))
+    }
+
+    /// Remove the entry `name` of the trash, and everything in it. A symlink
+    /// inside is removed as itself, never followed.
+    pub fn remove(&self, name: &[u8]) -> io::Result<()> {
+        check_component(name)?;
+        remove_tree(&self.0, name)
+    }
+}
+
+/// Remove `name` from the directory `dir`, emptying it first where it is a
+/// directory. Nothing removed in it before a failure is put back.
+fn remove_tree(dir: &OwnedFd, name: &[u8]) -> io::Result<()> {
+    let name = OsStr::from_bytes(name);
+    let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        rustix::fs::unlinkat(dir, name, AtFlags::empty())?;
+        return Ok(());
+    }
+    let inner = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut children = Vec::new();
+    for entry in Dir::read_from(inner.as_fd())? {
+        let entry = entry?;
+        let child = entry.file_name().to_bytes();
+        if child != b"." && child != b".." {
+            children.push(child.to_vec());
+        }
+    }
+    for child in children {
+        match remove_tree(&inner, &child) {
+            Err(e) if rustix::io::Errno::from_io_error(&e) != Some(rustix::io::Errno::NOENT) => {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
     Ok(())
 }
 

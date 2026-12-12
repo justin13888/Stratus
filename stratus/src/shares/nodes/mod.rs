@@ -21,6 +21,7 @@
 pub mod feed;
 pub mod index;
 pub mod leases;
+pub mod trash;
 pub mod tree;
 
 use std::ffi::OsStr;
@@ -298,6 +299,8 @@ struct Share {
     /// What the node index keys this share's entries by ([`index_key`]).
     key: String,
     path: PathBuf,
+    /// The root of the share's volume, whose reserved folder holds its trash.
+    volume: PathBuf,
     store: Arc<Store>,
 }
 
@@ -342,6 +345,7 @@ impl Share {
             name: name.to_string(),
             key: index_key(state, name, &share.path),
             path: share.path,
+            volume: share.volume,
             store: state.store.clone(),
         })
     }
@@ -939,6 +943,7 @@ mod tests {
             config::Share {
                 path: dir.path().to_path_buf(),
                 homes: true,
+                volume: dir.path().to_path_buf(),
             },
         )]);
         let auth = crate::auth::testing::service(None, None);

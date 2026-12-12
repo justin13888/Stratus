@@ -639,6 +639,7 @@ mod tests {
         let homes = Share {
             path: workdir.path().to_path_buf(),
             homes: true,
+            volume: workdir.path().to_path_buf(),
         };
         assert!(set(&HashMap::from([(HOME_SHARE.to_string(), homes)])).is_err());
         let store = Store::open(&workdir.path().join(FILE_NAME)).unwrap();

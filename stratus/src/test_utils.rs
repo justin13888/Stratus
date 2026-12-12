@@ -6,11 +6,26 @@
 use crate::config::{NetworkConfig, Share};
 use std::path::PathBuf;
 
-/// A share whose files are at `path`.
+/// A share whose files are at `path`, on a volume rooted there too. That
+/// volume holds no reserved folder, so it is not adopted and has no trash.
 pub fn share_at(path: impl Into<PathBuf>) -> Share {
+    let path = path.into();
     Share {
-        path: path.into(),
+        volume: path.clone(),
+        path,
         homes: false,
+    }
+}
+
+/// A share whose files are in the folder `files` of an adopted volume at
+/// `volume`, so it has a trash. Both folders are created.
+pub fn adopted_share_at(volume: &std::path::Path) -> Share {
+    std::fs::create_dir_all(volume.join(crate::config::RESERVED_FOLDER)).unwrap();
+    std::fs::create_dir_all(volume.join("files")).unwrap();
+    Share {
+        path: volume.join("files"),
+        homes: false,
+        volume: volume.to_path_buf(),
     }
 }
 

@@ -372,6 +372,56 @@
           }
         }
       },
+      "ProblemStatus400_f8f70284": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "properties": {
+                          "detail": {
+                            "type": "string"
+                          },
+                          "pointer": {
+                            "format": "json-pointer",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "pointer",
+                          "detail"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "type": {
+                      "const": "about:blank",
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "description": "Bad Request; Bad trash item ID; Bad node ID; Bad request; Bad grant",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ProblemStatus400_fa3624d5": {
         "content": {
           "application/problem+json": {
@@ -643,6 +693,104 @@
           }
         },
         "description": "Lease conflict; Too many leases; Wrong kind of entry",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemStatus409_6c945faa": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:original-location-gone",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:name-taken",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Name taken"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:cross-volume",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Cross-volume move"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:lease-conflict",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Lease conflict"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Original location gone; Name taken; Cross-volume move; Lease conflict; Wrong kind of entry",
         "headers": {
           "Server": {
             "description": "The configured server name.",
@@ -1697,6 +1845,62 @@
             }
           }
         }
+      },
+      "TrashUnavailableProblemStatus503": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:trash-unavailable",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Service Unavailable; Trash unavailable; Change feed unavailable",
+        "headers": {
+          "Retry-After": {
+            "description": "How long to wait before retrying, in seconds or as an HTTP-date",
+            "schema": {
+              "type": "string"
+            }
+          },
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -2210,6 +2414,26 @@
         ],
         "type": "object"
       },
+      "RestoreRequest": {
+        "description": "Where to restore a trash item.",
+        "properties": {
+          "name": {
+            "description": "Its name there; absent to keep the name it had. A name already taken\nis refused, never replaced: choose another.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "The ID of the directory to restore it into; absent to put it back in\nthe directory it was deleted from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SessionInfo": {
         "description": "A session of the signed-in user.",
         "properties": {
@@ -2348,6 +2572,72 @@
           "refresh_token",
           "session_id",
           "session_expires_in"
+        ],
+        "type": "object"
+      },
+      "TrashItem": {
+        "description": "An entry in a share's trash.",
+        "properties": {
+          "deleted_at": {
+            "description": "When it was deleted, in seconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "The item's ID in the share's trash.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EntryKind",
+            "description": "Whether it is a file or a directory."
+          },
+          "original_path": {
+            "description": "Where it was deleted from: its names from the share's root, joined\nby `/`.",
+            "type": "string"
+          },
+          "size": {
+            "description": "A file's size in bytes when it was deleted; absent for a directory.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "original_path",
+          "kind",
+          "deleted_at"
+        ],
+        "type": "object"
+      },
+      "TrashPage": {
+        "description": "One page of a share's trash, newest first.",
+        "properties": {
+          "items": {
+            "description": "The items on this page.",
+            "items": {
+              "$ref": "#/components/schemas/TrashItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Where the next page starts, to send back as `cursor`; absent on the\nlast page.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       }
@@ -3524,70 +3814,6 @@
       }
     },
     "/shares/{share}/entries/{path}": {
-      "delete": {
-        "operationId": "delete_entry",
-        "parameters": [
-          {
-            "description": "The share's configured name.",
-            "in": "path",
-            "name": "share",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The entry's path relative to the share root, with each `/` sent as\n`%2F`.",
-            "in": "path",
-            "name": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "$ref": "#/components/responses/Status204"
-          },
-          "400": {
-            "$ref": "#/components/responses/ProblemStatus400_1f40581f"
-          },
-          "401": {
-            "$ref": "#/components/responses/ProblemStatus401"
-          },
-          "403": {
-            "$ref": "#/components/responses/ProblemStatus403"
-          },
-          "404": {
-            "$ref": "#/components/responses/ProblemStatus404"
-          },
-          "406": {
-            "$ref": "#/components/responses/ProblemStatus406"
-          },
-          "408": {
-            "$ref": "#/components/responses/ProblemStatus408"
-          },
-          "409": {
-            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
-          },
-          "429": {
-            "$ref": "#/components/responses/ProblemStatus429"
-          },
-          "500": {
-            "$ref": "#/components/responses/ProblemStatus500"
-          },
-          "503": {
-            "$ref": "#/components/responses/ProblemStatus503_c447396c"
-          }
-        },
-        "security": [
-          {
-            "AccessToken": []
-          }
-        ],
-        "summary": "Deletes a file, or a directory and everything in it, from a share."
-      },
       "get": {
         "description": "Honours `Range` for a single range, and the conditional request fields.\nA `HEAD` is answered by this operation without its content.",
         "operationId": "get_entry",
@@ -4834,6 +5060,166 @@
       }
     },
     "/shares/{share}/nodes/{id}": {
+      "delete": {
+        "description": "A directory goes with everything in it. Its ID, and every ID under it, is\nretired; the entry can be restored from the trash until it is purged. The\nshare's root cannot be deleted.",
+        "operationId": "delete_node",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The node's ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashItem"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_f8f70284"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_6c945faa"
+          },
+          "410": {
+            "$ref": "#/components/responses/StaleNodeProblemStatus410"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/TrashUnavailableProblemStatus503"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Deletes an entry, moving it into the share's trash."
+      },
       "get": {
         "operationId": "get_node",
         "parameters": [
@@ -5802,6 +6188,271 @@
           }
         ],
         "summary": "Describes the root directory of a share, and gives its ID."
+      }
+    },
+    "/shares/{share}/trash": {
+      "get": {
+        "operationId": "list_trash",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page; absent for the first.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many items to list at most.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 1000,
+              "format": "uint32",
+              "maximum": 1000.0,
+              "minimum": 1.0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashPage"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_f8f70284"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_6c945faa"
+          },
+          "410": {
+            "$ref": "#/components/responses/StaleNodeProblemStatus410"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/TrashUnavailableProblemStatus503"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Lists a page of the share's trash, newest first."
+      }
+    },
+    "/shares/{share}/trash/{item}/restore": {
+      "post": {
+        "description": "It goes back where it was deleted from unless another directory or name\nis asked for. Nothing is ever replaced: where the name is taken, restore\nit under another.",
+        "operationId": "restore_trash_item",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The item's ID in the share's trash.",
+            "in": "path",
+            "name": "item",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/NodeStatus200"
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_f8f70284"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_6c945faa"
+          },
+          "410": {
+            "$ref": "#/components/responses/StaleNodeProblemStatus410"
+          },
+          "413": {
+            "$ref": "#/components/responses/ProblemStatus413"
+          },
+          "415": {
+            "$ref": "#/components/responses/ProblemStatus415"
+          },
+          "422": {
+            "$ref": "#/components/responses/ProblemStatus422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/TrashUnavailableProblemStatus503"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Restores an item from the share's trash, and gives its new ID."
       }
     }
   }

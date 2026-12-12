@@ -623,6 +623,7 @@ mod tests {
         let share = config::Share {
             path: homes.path().to_path_buf(),
             homes: true,
+            volume: homes.path().to_path_buf(),
         };
         let relayed = relayed("home", share);
         let alice_root = relayed
@@ -664,6 +665,7 @@ mod tests {
         let share = config::Share {
             path: homes.path().to_path_buf(),
             homes: true,
+            volume: homes.path().to_path_buf(),
         };
         let relayed = relayed("home", share);
         let mut alice = relayed.feed.subscribe("home/alice");
@@ -680,6 +682,7 @@ mod tests {
         let share = config::Share {
             path: "/srv/homes".into(),
             homes: true,
+            volume: "/srv".into(),
         };
         let event = |paths: &[&str]| {
             paths
