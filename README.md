@@ -54,25 +54,26 @@ This is a Rust workspace containing four crates:
 
 Prerequisites:
 
-- rustup
-- [just](https://github.com/casey/just) — task runner (`cargo install just`)
-- [lefthook](https://github.com/evilmartians/lefthook) — git hooks manager (see install options below)
+- rustup (the toolchain is pinned in `rust-toolchain.toml`)
+- [mise](https://mise.jdx.dev) — installs the remaining tools ([hk](https://hk.jdx.dev) and pkl) and runs the tasks
 
 ### Git Hooks
 
 ```bash
-lefthook install
+mise install          # install hk and pkl
+hk install --mise     # install the pre-commit and pre-push hooks
 ```
 
 ### Useful Commands
 
 ```bash
-just pre-commit   # run pre-commit checks locally
-just pre-push     # run pre-push checks locally
-just fmt          # fix formatting
-just lint         # fix auto-fixable lint issues
-just clippy       # check for lint errors
-just test         # run tests
+hk run pre-commit --all   # run pre-commit checks locally
+hk run pre-push           # run pre-push checks locally
+mise run fmt              # fix formatting
+mise run fmt-check        # check formatting
+mise run lint             # fix auto-fixable lint issues
+mise run clippy           # check for lint errors
+mise run test             # run tests
 ```
 
 ### Generate Password Hashes

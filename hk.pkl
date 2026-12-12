@@ -1,0 +1,55 @@
+amends "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Config.pkl"
+
+// Every step runs a mise task (mise.toml), so the hooks, CI and a human run the same commands.
+// The cargo steps run one after another through `depends`: they share the target directory's
+// lock and rewrite the same files, so running them in parallel gains nothing.
+// pre-commit steps only run when a Rust source or manifest is staged. pre-push steps run on every
+// push, like CI: they check the whole workspace whatever the pushed files are.
+
+local rust = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps {
+            ["fmt"] {
+                glob = rust
+                check = "mise run fmt-check"
+                fix = "mise run fmt"
+            }
+            ["clippy-fix"] {
+                glob = rust
+                depends = "fmt"
+                check = "mise run clippy"
+                fix = "mise run lint"
+            }
+            ["clippy"] {
+                glob = rust
+                depends = "clippy-fix"
+                check = "mise run clippy"
+            }
+        }
+    }
+    ["pre-push"] {
+        steps {
+            ["fmt-check"] {
+                check = "mise run fmt-check"
+            }
+            ["clippy"] {
+                depends = "fmt-check"
+                check = "mise run clippy"
+            }
+            // `cargo test` is off: from an empty target/ the whole hook with it took 240 s against
+            // a 3-minute budget, the test build alone 87 s and the tests 25 s. A later run on a
+            // quieter machine took 27 s for the hook as shipped and 82 s more for `mise run test`,
+            // so with the test the hook swings across the budget with load; without it, it took
+            // 27-44 s. CI runs it on every push and pull request; run `mise run test` by hand
+            // before pushing a change to code.
+            // ["test"] {
+            //     depends = "clippy"
+            //     check = "mise run test"
+            // }
+        }
+    }
+}

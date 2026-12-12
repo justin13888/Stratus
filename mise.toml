@@ -1,0 +1,31 @@
+# Tools and tasks for Stratus. The git hooks (hk.pkl), CI and a human run the same commands.
+#
+# Rust itself comes from rustup via rust-toolchain.toml, not mise.
+
+[tools]
+hk = "2.16.0"
+pkl = "0.33.1"
+
+[env]
+# Let the installed git hooks find hk and pkl through mise.
+HK_MISE = "1"
+
+[tasks.fmt]
+description = "Fix formatting"
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+description = "Check formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "Fix auto-fixable lint issues"
+run = "cargo clippy --all-targets --fix --allow-dirty -- -D warnings"
+
+[tasks.clippy]
+description = "Check for lint errors"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run all tests"
+run = "cargo test --all"
