@@ -25,7 +25,13 @@ impl NodeId {
         Self(bytes)
     }
 
-    fn from_blob(blob: Vec<u8>) -> rusqlite::Result<Self> {
+    /// The ID's 16 bytes, as the state store keeps them.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// The ID the state store kept as `blob`.
+    pub fn from_blob(blob: Vec<u8>) -> rusqlite::Result<Self> {
         let bytes: [u8; 16] = blob.try_into().map_err(|blob: Vec<u8>| {
             rusqlite::Error::FromSqlConversionFailure(
                 blob.len(),
@@ -181,6 +187,28 @@ pub fn path(
     }
     names.reverse();
     Ok(Some(names))
+}
+
+/// The directories holding `id`, nearest first and the share's root last, if
+/// `id` is indexed in the share.
+pub fn ancestors(
+    tx: &Transaction<'_>,
+    share: &str,
+    id: NodeId,
+) -> rusqlite::Result<Option<Vec<NodeId>>> {
+    let Some(node) = get(tx, share, id)? else {
+        return Ok(None);
+    };
+    let mut ancestors = Vec::new();
+    let mut next = node.parent;
+    while let Some(id) = next {
+        let Some(node) = get(tx, share, id)? else {
+            return Ok(None);
+        };
+        ancestors.push(id);
+        next = node.parent;
+    }
+    Ok(Some(ancestors))
 }
 
 /// The ID of the entry `name` in the directory `parent`, if it is indexed.

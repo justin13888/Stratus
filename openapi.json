@@ -291,6 +291,56 @@
           }
         }
       },
+      "ProblemStatus400_6cd8f801": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "properties": {
+                          "detail": {
+                            "type": "string"
+                          },
+                          "pointer": {
+                            "format": "json-pointer",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "pointer",
+                          "detail"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "type": {
+                      "const": "about:blank",
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "description": "Bad Request; Bad lease ID; Bad node ID; Bad request; Bad grant",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ProblemStatus400_8b76b0a0": {
         "content": {
           "application/problem+json": {
@@ -505,7 +555,7 @@
           }
         }
       },
-      "ProblemStatus409": {
+      "ProblemStatus409_069fc0d0": {
         "content": {
           "application/problem+json": {
             "schema": {
@@ -526,6 +576,131 @@
           }
         },
         "description": "Wrong kind of entry",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemStatus409_35db305d": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:lease-conflict",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Lease conflict"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:too-many-leases",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "title": "Too many leases"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "about:blank",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Lease conflict; Too many leases; Wrong kind of entry",
+        "headers": {
+          "Server": {
+            "description": "The configured server name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemStatus410": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "const": "urn:stratus:problem:lease-expired",
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "epoch": {
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "const": "urn:stratus:problem:stale-node",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "epoch"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "description": "Lease expired; Stale node ID",
         "headers": {
           "Server": {
             "description": "The configured server name.",
@@ -1709,6 +1884,57 @@
         ],
         "type": "string"
       },
+      "Lease": {
+        "description": "A live lease.",
+        "properties": {
+          "expires_in_ms": {
+            "description": "How many milliseconds it lives from now unless renewed.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "fencing_token": {
+            "description": "What an exclusive lease's writes carry: larger than every token issued\nfor the entry before it, restarts included. Absent for a shared lease.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The lease's ID: 32 lowercase hexadecimal digits.",
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/Mode"
+          },
+          "node": {
+            "description": "The ID of the entry it is on.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "node",
+          "mode",
+          "expires_in_ms"
+        ],
+        "type": "object"
+      },
+      "LeaseRequest": {
+        "description": "What acquiring a lease takes.",
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/Mode",
+            "description": "`shared` to read a file, alongside other readers; `exclusive` to\nwrite a file, or to move, rename or delete a directory and everything\nin it, alone. A directory takes only exclusive leases, and the share's\nroot takes none."
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
       "Listing": {
         "description": "A directory's entries, directories first and then by name.",
         "properties": {
@@ -1762,6 +1988,14 @@
           "session_id"
         ],
         "type": "object"
+      },
+      "Mode": {
+        "description": "What a lease lets its holder do.",
+        "enum": [
+          "shared",
+          "exclusive"
+        ],
+        "type": "string"
       },
       "Node": {
         "description": "An entry of a share, as the filesystem describes it now.",
@@ -3152,7 +3386,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -3221,7 +3455,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -3342,7 +3576,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "412": {
             "$ref": "#/components/responses/Status412"
@@ -3594,7 +3828,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "413": {
             "content": {
@@ -3781,7 +4015,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4034,7 +4268,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "413": {
             "$ref": "#/components/responses/ProblemStatus413"
@@ -4111,7 +4345,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4129,6 +4363,237 @@
           }
         ],
         "summary": "Revokes a grant on a share."
+      }
+    },
+    "/shares/{share}/leases/{lease}": {
+      "delete": {
+        "operationId": "release_lease",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The lease's ID.",
+            "in": "path",
+            "name": "lease",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "$ref": "#/components/responses/Status204"
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_6cd8f801"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_35db305d"
+          },
+          "410": {
+            "$ref": "#/components/responses/ProblemStatus410"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Releases a lease."
+      }
+    },
+    "/shares/{share}/leases/{lease}/renew": {
+      "post": {
+        "description": "A lease that has expired cannot be renewed; acquire a new one.",
+        "operationId": "renew_lease",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The lease's ID.",
+            "in": "path",
+            "name": "lease",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Lease"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_6cd8f801"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_35db305d"
+          },
+          "410": {
+            "$ref": "#/components/responses/ProblemStatus410"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Renews a lease, so it lives the full `expires_in_ms` from now."
       }
     },
     "/shares/{share}/listing": {
@@ -4168,7 +4633,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4234,7 +4699,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "429": {
             "$ref": "#/components/responses/ProblemStatus429"
@@ -4300,7 +4765,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -4483,7 +4948,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -4562,7 +5027,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -4688,7 +5153,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"
@@ -4715,6 +5180,187 @@
           }
         ],
         "summary": "Reads a file's contents."
+      }
+    },
+    "/shares/{share}/nodes/{id}/leases": {
+      "post": {
+        "description": "It lives for `expires_in_ms` unless renewed. Every lease is void once the\nserver restarts.",
+        "operationId": "acquire_lease",
+        "parameters": [
+          {
+            "description": "The share's configured name.",
+            "in": "path",
+            "name": "share",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The node's ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Lease"
+                }
+              }
+            },
+            "description": "the lease was granted",
+            "headers": {
+              "Cache-Control": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-store",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true
+              },
+              "Referrer-Policy": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "no-referrer",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "A request this response causes carries no `Referer`",
+                "required": true
+              },
+              "Server": {
+                "description": "The configured server name.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Strict-Transport-Security": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The host is to be reached over HTTPS only, per RFC 6797. Sent only on a response to a request conveyed over a secure transport"
+              },
+              "X-Content-Type-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "nosniff",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true
+              },
+              "X-Frame-Options": {
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "const": "DENY",
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "The response is not to be rendered in a frame",
+                "required": true
+              },
+              "X-RateLimit-Limit": {
+                "description": "Requests permitted per window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests remaining in the current window",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current window resets",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ProblemStatus400_6cd8f801"
+          },
+          "401": {
+            "$ref": "#/components/responses/ProblemStatus401"
+          },
+          "403": {
+            "$ref": "#/components/responses/ProblemStatus403"
+          },
+          "404": {
+            "$ref": "#/components/responses/ProblemStatus404"
+          },
+          "406": {
+            "$ref": "#/components/responses/ProblemStatus406"
+          },
+          "408": {
+            "$ref": "#/components/responses/ProblemStatus408"
+          },
+          "409": {
+            "$ref": "#/components/responses/ProblemStatus409_35db305d"
+          },
+          "410": {
+            "$ref": "#/components/responses/ProblemStatus410"
+          },
+          "413": {
+            "$ref": "#/components/responses/ProblemStatus413"
+          },
+          "415": {
+            "$ref": "#/components/responses/ProblemStatus415"
+          },
+          "422": {
+            "$ref": "#/components/responses/ProblemStatus422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ProblemStatus429"
+          },
+          "500": {
+            "$ref": "#/components/responses/ProblemStatus500"
+          },
+          "503": {
+            "$ref": "#/components/responses/ProblemStatus503_c775aa6c"
+          }
+        },
+        "security": [
+          {
+            "AccessToken": []
+          }
+        ],
+        "summary": "Acquires a lease on an entry."
       }
     },
     "/shares/{share}/root": {
@@ -4754,7 +5400,7 @@
             "$ref": "#/components/responses/ProblemStatus408"
           },
           "409": {
-            "$ref": "#/components/responses/ProblemStatus409"
+            "$ref": "#/components/responses/ProblemStatus409_069fc0d0"
           },
           "410": {
             "$ref": "#/components/responses/StaleNodeProblemStatus410"

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::config::Share;
 use crate::db::Store;
+use crate::leases::Leases;
 use crate::shares::nodes::feed::Feeds;
 use crate::vfs::Vfs;
 
@@ -14,6 +15,9 @@ pub struct ShareState<V: Vfs> {
     pub store: Arc<Store>,
     /// Each share's change feed.
     pub feeds: Feeds,
+    /// The leases on the shares' entries, which last only as long as this
+    /// state does.
+    pub leases: Leases,
 }
 
 impl<V: Vfs> ShareState<V> {
@@ -22,6 +26,7 @@ impl<V: Vfs> ShareState<V> {
             feeds: Feeds::new(shares.keys()),
             shares: Arc::new(shares),
             vfs,
+            leases: Leases::new(store.clone()),
             store,
         }
     }
