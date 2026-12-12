@@ -1017,6 +1017,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_escaping_symlinks_denied_when_following() {
+        for uri in [
+            "/shares/s/escape_file",
+            "/shares/s/escape/outside-secret.txt",
+            "/shares/s/escape",
+            "/shares/s/up/outside/outside-secret.txt",
+            "/shares/s/inner_link/..%2F..%2Foutside%2Foutside-secret.txt",
+        ] {
+            let fx = crate::path_props::Fixture::new();
+            let status = send_to_fixture(&fx, true, http::Method::GET, uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_get_symlink_to_directory_serves_listing() {
         let fx = crate::path_props::Fixture::new();
         let mut shares = HashMap::new();
@@ -1119,7 +1134,7 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig {
-                cases: 192,
+                cases: 512,
                 failure_persistence: None,
                 ..ProptestConfig::default()
             })]

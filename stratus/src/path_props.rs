@@ -73,7 +73,8 @@ pub fn segment() -> impl Strategy<Value = String> {
     )
     .prop_map(|chars| chars.into_iter().collect::<String>());
     prop_oneof![
-        4 => prop::sample::select(FIXTURE_SEGMENTS).prop_map(str::to_string),
+        // Fixture names dominate so most paths resolve to something real.
+        8 => prop::sample::select(FIXTURE_SEGMENTS).prop_map(str::to_string),
         4 => prop::sample::select(ADVERSARIAL_SEGMENTS).prop_map(str::to_string),
         2 => short,
         // NAME_MAX on Linux is 255 bytes: one at the limit, one over it.
@@ -82,8 +83,14 @@ pub fn segment() -> impl Strategy<Value = String> {
 }
 
 /// A sequence of segments forming a share-relative path.
+///
+/// Short paths are weighted up: every component of a path must exist for
+/// it to resolve, so long random paths mostly stop at "not found".
 pub fn segments() -> impl Strategy<Value = Vec<String>> {
-    proptest::collection::vec(segment(), 1..7)
+    prop_oneof![
+        3 => proptest::collection::vec(segment(), 1..3),
+        1 => proptest::collection::vec(segment(), 3..7),
+    ]
 }
 
 /// How a path is spelled in a request URI.
