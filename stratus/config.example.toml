@@ -1,24 +1,22 @@
 # Stratus Server Configuration
-# This is an example configuration file showing all available options
 #
-# Implementation Status:
-# ✅ = Fully implemented and working
-# ⚠️  = Partially implemented (loaded but not fully applied)
-# ❌ = Not yet implemented (loaded but not used)
+# This example shows every option there is. Each one is in effect: the server
+# refuses to start on a key it does not know, so a misspelt or removed option
+# is an error, never silently ignored. A test checks this file against the
+# configuration schema.
 
 [server]
-# Server bind address ✅
+# Server bind address
 bind_address = "0.0.0.0" # Note: You may want to change this
 
-# Server port ✅
+# Server port
 port = 8443
 
-# Server name/identifier ✅ (used in Server response header)
+# Server name/identifier (used in the Server response header)
 server_name = "Stratus"
 
-# Working directory for the server (optional) ✅ (used for server-generated files)
-# Does NOT change the process's working directory - only used as base path for server data
-# Defaults to current directory if not specified
+# Directory for server-generated files such as the state database. It does
+# NOT change the process's working directory. Defaults to the current directory.
 # workdir = "/var/lib/stratus"
 
 [tls]
@@ -27,215 +25,114 @@ server_name = "Stratus"
 # and requests in flight finish on the old one. A file that fails to load is ignored and
 # the running certificate is kept.
 
-# Path to the PEM certificate chain ✅
+# Path to the PEM certificate chain
 cert_file = "cert.pem"
 
-# Path to the PEM private key ✅
+# Path to the PEM private key
 key_file = "key.pem"
 
 [http2]
-# Initial connection-level flow-control window (bytes) ✅
+# Initial connection-level flow-control window (bytes)
 # initial_connection_window_size = 4194304
 
-# Initial stream-level flow-control window (bytes) ✅
+# Initial stream-level flow-control window (bytes)
 # initial_stream_window_size = 2097152
 
-# Maximum concurrent streams per connection ✅
+# Maximum concurrent streams per connection
 # max_concurrent_streams = 128
 
-# Interval between HTTP/2 PING frames (seconds, 0 = off) ✅
+# Interval between HTTP/2 PING frames (seconds, 0 = off)
 # keepalive_interval = 60
 
-# Time to wait for a PING acknowledgement before closing (seconds) ✅
+# Time to wait for a PING acknowledgement before closing (seconds)
 # keepalive_timeout = 20
 
 [logging]
-# Log level: "trace", "debug", "info", "warn", "error" ✅
+# Log level: "trace", "debug", "info", "warn", "error"
 level = "info"
 
-# Log file path (optional, logs to stdout if not specified) ✅
-# Enables daily rotating file logs when specified
+# Log file path; logs go to stdout when unset. Enables daily rotating file logs.
 # file = "/var/log/stratus/server.log"
 
-# Enable per-request access logging (method, route, status, duration) ✅
+# Enable per-request access logging (method, route, status, duration)
 # access_log = true
 
 # Prometheus metrics are always served at /metrics on the main HTTP/2 + TLS listener.
 
 [network]
-# Maximum number of open connections ✅
+# Maximum number of open connections
 # max_connections = 10000
 
-# How long shutdown, or a certificate reload, lets requests in flight finish (seconds) ✅
+# How long shutdown, or a certificate reload, lets requests in flight finish (seconds)
 # connection_timeout = 60
 
-# Request timeout (seconds) ✅ (answered with 408)
+# Request timeout (seconds, answered with 408)
 # request_timeout = 30
 
-# Maximum upload body size (bytes) ✅ (answered with 413)
-# Default: 100MB
+# Largest upload accepted (bytes, answered with 413). Default: 100MB
 # max_request_size = 104857600
 
-# Enable TCP keepalive ✅
+# Enable TCP keepalive
 # tcp_keepalive = true
 
-# TCP keepalive interval (seconds) ✅
+# TCP keepalive interval (seconds)
 # tcp_keepalive_interval = 60
 
-# Enable TCP nodelay (disable Nagle's algorithm) ✅
+# Enable TCP nodelay (disable Nagle's algorithm)
 # tcp_nodelay = true
 
-# Listen backlog size ✅
+# Listen backlog size
 # listen_backlog = 1024
 
 [security]
-# There is no sign-in yet: every request is anonymous, so only guest_ok shares
-# are readable and nothing is writable. OpenID Connect sign-in is planned.
-
-# Strict-Transport-Security max-age (seconds) ✅
+# Strict-Transport-Security max-age (seconds)
 # hsts_max_age = 63072000
 
-# Add includeSubDomains to Strict-Transport-Security ✅
+# Add includeSubDomains to Strict-Transport-Security
 # hsts_include_subdomains = true
 
-# Enable rate limiting ✅ (per client address, answered with 429)
+# Enable rate limiting (per client address, answered with 429)
 # rate_limiting_enabled = false
 
-# Rate limit: requests per minute per client ✅
+# Rate limit: requests per minute per client
 # rate_limit = 60
 
-# Requests a client may make beyond the rate before being refused ✅
+# Requests a client may make beyond the rate before being refused
 # rate_limit_burst = 10
 
-# Take the client address from X-Forwarded-For, as appended by one trusted proxy ✅
+# Take the client address from X-Forwarded-For, as appended by one trusted proxy
 # trust_proxy_headers = false
 
-# Minimum response size to compress with gzip, br, or zstd (bytes) ✅
+# Minimum response size to compress with gzip, br, or zstd (bytes)
 # compression_min_size = 1024
 
-# Directory Shares Configuration
-# Similar to Samba, each share is defined as [shares.<name>]
-# The share name becomes the default mount point unless overridden
+# Volumes and shares
+#
+# A volume is a directory tree on the server, declared as [volumes.<name>].
+# A share is one folder of a volume, declared as [shares.<name>]. Names are 1 to
+# 64 lowercase letters, digits, '-' and '_'; a share's name is its URL segment.
+#
+# - Every volume and share folder must exist and be a directory at startup.
+# - Volumes must not overlap, and neither may shares: none may be inside another.
+# - A share's folder is a relative path inside its volume, never the volume's
+#   root, and never `.stratus`, which is reserved for server state.
+# - Symlinks inside a share are never served.
+#
+# Who may use a share is not configured here: grants are kept in the database.
+# There is no sign-in yet, so a running server refuses every share request.
 
-[shares.test]
-description = "Test share for development"
-path = "./test"                             # ✅ Path validated on startup
-enabled = true                              # ✅ Disabled shares are filtered out
-browseable = true                           # ✅ Listing refused when false
-read_only = false                           # ✅ Enforced on upload and delete operations
-guest_ok = true                             # ✅ Anonymous callers get read-only access
+[volumes.local]
+# Where the volume is mounted on the server
+path = "./test"
 
-# [shares.public]
-# # Human-readable description
-# description = "Public file share"
+[shares.files]
+# The volume the share lives on
+volume = "local"
 
-# # Filesystem path to share
-# path = "/srv/shares/public"
+# The share's folder, relative to the volume's path
+folder = "files"
 
-# # Whether the share is enabled
-# enabled = true
-
-# # Whether the share is browseable/listable
-# browseable = true
-
-# # Whether the share is read-only
-# read_only = false
-
-# # ACCESS CONTROL LISTS (ACLs) - ✅ Fully implemented
-# # Authorization is checked in this order:
-# # 1. deny_list (takes precedence over everything)
-# # 2. admin_list (grants full access)
-# # 3. write_list (grants read + write access)
-# # 4. read_list (grants read-only access)
-# # 5. If all lists are empty, all authenticated users get default access
-# #    (read/write if not read_only, read-only if read_only)
-# #
-# # Groups can be specified as: "groupname", "@groupname", or "+groupname"
-# # Examples: ["alice", "bob", "@developers", "+admins"]
-
-# # List of users/groups with read access
-# # Empty = all authenticated users (if other lists are also empty)
-# read_list = []
-
-# # List of users/groups with write access
-# # Empty = all authenticated users can write (if not read_only and other lists are empty)
-# write_list = []
-
-# # List of users/groups with admin access (full control)
-# admin_list = ["admin"]
-
-# # List of users/groups explicitly DENIED access (takes precedence over all other lists)
-# deny_list = []
-
-# # Allow anonymous access (anonymous callers get read-only access)
-# # Write operations always require a signed-in user
-# guest_ok = false
-
-# # Maximum number of concurrent connections to this share (optional)
-# # max_connections = 100
-
-# # Hide dot files (files starting with '.')
-# hide_dot_files = false
-
-# # Follow symbolic links
-# # SECURITY: When false (recommended), symlinks are completely denied.
-# # When true, symlinks are allowed but validated to ensure they stay within the share boundary.
-# # Symlinks pointing outside the share are always denied regardless of this setting.
-# follow_symlinks = false
-
-# # File patterns to exclude (glob patterns)
-# exclude_patterns = ["*.tmp", "*.swp", ".DS_Store"]
-
-# # File patterns to include (empty = all files)
-# include_patterns = []
-
-# # Enable versioning/snapshots
-# versioning = false
-
-# # Maximum file size allowed for upload (bytes, 0 = unlimited)
-# max_file_size = 0
-
-# # Enable file locking ❌ (loaded but not yet implemented)
-# file_locking = true
-
-# # Custom mount point/URL path (defaults to share name) ❌ (loaded but not yet implemented)
-# # mount_point = "/custom-path"
-
-# [shares.media]
-# description = "Media library"
-# path = "/srv/media"
-# enabled = true
-# browseable = true
-# read_only = true
-# read_list = []
-# write_list = ["admin", "media-editors"]
-# admin_list = ["admin"]
-# deny_list = []
-# guest_ok = true
-# hide_dot_files = true
-# follow_symlinks = false
-# exclude_patterns = []
-# include_patterns = ["*.mp4", "*.mkv", "*.mp3", "*.flac", "*.jpg", "*.png"]
-# versioning = false
-# max_file_size = 0
-# file_locking = true
-
-# [shares.documents]
-# description = "Private documents"
-# path = "/srv/documents"
-# enabled = true
-# browseable = true
-# read_only = false
-# read_list = ["admin", "users"]
-# write_list = ["admin", "users"]
-# admin_list = ["admin"]
-# deny_list = ["guest"]
-# guest_ok = false
-# hide_dot_files = false
-# follow_symlinks = false
-# exclude_patterns = ["*.tmp", "~*"]
-# include_patterns = []
-# versioning = true
-# max_file_size = 536870912          # 512MB
-# file_locking = true
-# mount_point = "/docs"
+# How the share's files are stored: "plaintext", or "e2ee" (end-to-end
+# encrypted by the clients). Fixed when the share is created. E2EE is not
+# implemented yet, and a share declaring it is refused at startup.
+mode = "plaintext"

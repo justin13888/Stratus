@@ -436,10 +436,10 @@
         "properties": {
           "status": {
             "$ref": "#/components/schemas/HealthStatus",
-            "description": "`ok` when every enabled share is reachable, `degraded` otherwise."
+            "description": "`ok` when every share is reachable, `degraded` otherwise."
           },
           "unavailable_shares": {
-            "description": "The enabled shares whose directory cannot be reached.",
+            "description": "The shares whose directory cannot be reached.",
             "items": {
               "type": "string"
             },
@@ -464,7 +464,7 @@
         "description": "A directory's entries, directories first and then by name.",
         "properties": {
           "entries": {
-            "description": "The entries the share shows: hidden, excluded and escaping entries are\nleft out.",
+            "description": "The directory's entries: symlinks, which are never served, are left\nout.",
             "items": {
               "$ref": "#/components/schemas/DirEntry"
             },
@@ -526,7 +526,7 @@
                 }
               }
             },
-            "description": "every enabled share is reachable",
+            "description": "every share is reachable",
             "headers": {
               "Cache-Control": {
                 "content": {
@@ -630,7 +630,7 @@
                 }
               }
             },
-            "description": "an enabled share is unreachable",
+            "description": "a share is unreachable",
             "headers": {
               "Server": {
                 "description": "The configured server name.",
@@ -642,7 +642,7 @@
             }
           }
         },
-        "summary": "Reports whether the server can reach every enabled share."
+        "summary": "Reports whether the server can reach every share."
       }
     },
     "/metrics": {
@@ -1569,11 +1569,6 @@
                     },
                     {
                       "properties": {
-                        "limit": {
-                          "format": "uint64",
-                          "minimum": 0.0,
-                          "type": "integer"
-                        },
                         "type": {
                           "const": "about:blank",
                           "type": "string"
@@ -1584,7 +1579,7 @@
                 }
               }
             },
-            "description": "Payload Too Large; Upload too large; the request body exceeds the configured limit",
+            "description": "Payload Too Large; the request body exceeds the configured limit",
             "headers": {
               "Server": {
                 "description": "The configured server name.",
