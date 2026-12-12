@@ -3,7 +3,8 @@ amends "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Config.
 // Every step runs a mise task (mise.toml), so the hooks, CI and a human run the same commands.
 // The cargo steps run one after another through `depends`: they share the target directory's
 // lock and rewrite the same files, so running them in parallel gains nothing.
-// Steps only run when a Rust source or manifest is among the committed or pushed files.
+// pre-commit steps only run when a Rust source or manifest is staged. pre-push steps run on every
+// push, like CI: they check the whole workspace whatever the pushed files are.
 
 local rust = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
 
@@ -33,16 +34,13 @@ hooks {
     ["pre-push"] {
         steps {
             ["fmt-check"] {
-                glob = rust
                 check = "mise run fmt-check"
             }
             ["clippy"] {
-                glob = rust
                 depends = "fmt-check"
                 check = "mise run clippy"
             }
             ["test"] {
-                glob = rust
                 depends = "clippy"
                 check = "mise run test"
             }
