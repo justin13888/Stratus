@@ -12,8 +12,9 @@
 //! The journal is a redo log. [`Journal::commit`] works in this order:
 //!
 //! 1. Write a commit record beside the journal (`<name>.commit.pending`)
-//!    naming the file, its device and inode, the ranges and the new size,
-//!    and sync it.
+//!    naming the file, its device and inode, its birth time and its inode's
+//!    generation (as far as its filesystem reports them), the ranges and the
+//!    new size, and sync it.
 //! 2. Rename it to `<name>.commit` and sync the journal's directory. This is
 //!    the commit point: the record is durable, and nothing of the file has
 //!    changed yet.
@@ -126,10 +127,98 @@ struct Record {
     /// never writes into another file that took its name since.
     dev: u64,
     ino: u64,
+    /// How the file was born, which tells it apart from a later file given
+    /// its inode once it was removed. `None` where its filesystem reports
+    /// neither a birth time nor a generation, and in a record written before
+    /// records held it: recovery then keeps the record rather than replay it
+    /// on the device and inode alone.
+    #[serde(default)]
+    born: Option<Birth>,
     /// The ranges to copy, each `start..end`.
     ranges: Vec<(u64, u64)>,
     /// The file's length once committed.
     size: u64,
+}
+
+/// What tells a file apart from every earlier and later file given the same
+/// inode, as far as its filesystem reports it: at least one of the two.
+/// Neither changes while the file exists, however it is written.
+///
+/// Both are kept where both are reported, and both must match: a birth time
+/// is only as fine as the kernel's clock tick, so a file removed and made
+/// again at once can be born at the same time with the same inode, and a
+/// generation (random for a new inode on ext4, xfs and tmpfs) is what tells
+/// them apart there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Birth {
+    /// When the file was created (`statx`'s `stx_btime`): seconds and
+    /// nanoseconds.
+    time: Option<(i64, u32)>,
+    /// The inode's generation (`FS_IOC_GETVERSION`).
+    generation: Option<std::ffi::c_long>,
+}
+
+impl Birth {
+    /// What `file`'s filesystem reports of its birth; `None` where it
+    /// reports neither.
+    fn of(file: &File) -> Option<Self> {
+        let born = Self {
+            time: birth_time(file).ok().flatten(),
+            generation: generation(file).ok(),
+        };
+        (born.time.is_some() || born.generation.is_some()).then_some(born)
+    }
+
+    /// Whether `file` was born as `self` says, by everything `self` holds.
+    /// Fails where `file` cannot be read for any of it.
+    fn matches(self, file: &File) -> io::Result<bool> {
+        if self.time.is_none() && self.generation.is_none() {
+            return Err(io::Error::other("the birth holds nothing to compare"));
+        }
+        if let Some(time) = self.time {
+            let now = birth_time(file)?.ok_or_else(|| {
+                io::Error::other("the file's filesystem no longer reports its birth time")
+            })?;
+            if now != time {
+                return Ok(false);
+            }
+        }
+        if let Some(generation_then) = self.generation
+            && generation(file)? != generation_then
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+/// When `file` was created, where its filesystem reports it.
+fn birth_time(file: &File) -> io::Result<Option<(i64, u32)>> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    let stat = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)?;
+    Ok((stat.stx_mask & StatxFlags::BTIME.bits() != 0)
+        .then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)))
+}
+
+/// The generation of `file`'s inode, where its filesystem keeps one.
+fn generation(file: &File) -> io::Result<std::ffi::c_long> {
+    use rustix::ioctl::{Updater, ioctl, opcode};
+    use std::ffi::c_long;
+    // `FS_IOC_GETVERSION` is `_IOR('v', 1, long)`, though filesystems write
+    // an int through it. A zeroed long holds either; only equality between
+    // two reads matters, and both are read this same way.
+    const FS_IOC_GETVERSION: rustix::ioctl::Opcode = opcode::read::<c_long>(b'v', 1);
+    let mut generation: c_long = 0;
+    // SAFETY: the opcode is `FS_IOC_GETVERSION`, whose argument is a pointer
+    // the kernel writes at most a long through, and `generation` is a long
+    // that outlives the call.
+    unsafe {
+        ioctl(
+            file,
+            Updater::<FS_IOC_GETVERSION, c_long>::new(&mut generation),
+        )
+    }?;
+    Ok(generation)
 }
 
 /// A step of [`Journal::commit`], each reported once it is done. A crash
@@ -408,6 +497,7 @@ impl Journal {
             names: target.names.clone(),
             dev: meta.dev(),
             ino: meta.ino(),
+            born: Birth::of(file),
             ranges: ranges.as_slice().to_vec(),
             size,
         };
@@ -657,8 +747,9 @@ pub struct Recovered {
 /// and the names under it. An error of kind [`io::ErrorKind::NotFound`]
 /// means the file is gone, and its write is discarded; any other keeps the
 /// record and its journal, to try again at the next start. A file that is
-/// not the one the write committed to, by device and inode, is never
-/// written.
+/// not the one the write committed to, by device and inode and when it was
+/// born, is never written: one that may be, but whose birth cannot be
+/// compared, keeps the record and its journal.
 pub fn recover(
     dir: &Path,
     open: impl Fn(&Path, &[Vec<u8>]) -> io::Result<File>,
@@ -741,7 +832,7 @@ fn finish(
     let finished = match open(&root, &record.names) {
         Ok(file) => {
             let meta = file.metadata()?;
-            if (meta.dev(), meta.ino()) == (record.dev, record.ino) {
+            if (meta.dev(), meta.ino()) == (record.dev, record.ino) && born_as(&record, &file)? {
                 apply(&journal, &record, &file, &mut |_| {})?;
                 true
             } else {
@@ -767,6 +858,21 @@ fn finish(
     sync_dir(record_path.parent().unwrap_or_else(|| Path::new(".")))?;
     std::fs::remove_file(journal_path)?;
     Ok(finished)
+}
+
+/// Whether `file`, which has the device and inode `record` names, is the
+/// file the write committed to rather than a later one given its inode.
+/// Fails where that cannot be told: the record holds no birth (its
+/// filesystem reports none, or it was written before records kept one), or
+/// `file`'s cannot be read.
+fn born_as(record: &Record, file: &File) -> io::Result<bool> {
+    match record.born {
+        Some(born) => born.matches(file),
+        None => Err(io::Error::other(
+            "the record does not say when its file was born, so its file cannot be told \
+             from a later one given the same inode; remove the record to discard the write",
+        )),
+    }
 }
 
 /// `name` without `suffix`, where it ends in it and is more than it.
@@ -1388,6 +1494,78 @@ mod tests {
             std::fs::read(case.target()).unwrap(),
             CrashCase::old_contents()
         );
+    }
+
+    /// A file with the device and inode a committed write names, but born
+    /// otherwise, is a later file given the inode: its write is discarded
+    /// without writing anything. A record that does not say when its file
+    /// was born, as one written before records did, is kept, not replayed on
+    /// the device and inode alone. Neither depends on the filesystem handing
+    /// a freed inode back.
+    #[tokio::test]
+    async fn test_recovery_tells_a_file_from_a_later_one_given_its_inode() {
+        let committed = || async {
+            let dir = tempfile::tempdir().unwrap();
+            let case = CrashCase {
+                dir: dir.path().to_path_buf(),
+            };
+            std::fs::write(case.target(), CrashCase::old_contents()).unwrap();
+            let mut step = |step| assert!(step != Step::Committed, "crashed at the commit point");
+            let failed = std::panic::AssertUnwindSafe(case.run(&mut step));
+            assert!(futures::FutureExt::catch_unwind(failed).await.is_err());
+            (dir, case)
+        };
+        let rewrite = |case: &CrashCase, edit: &dyn Fn(&mut serde_json::Value)| {
+            let path = case.journals().join("j.commit");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            edit(&mut record);
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        };
+
+        let probe = tempfile::tempfile().unwrap();
+        let born = Birth::of(&probe).expect("the test's filesystem reports no birth");
+        assert!(born.matches(&probe).unwrap());
+        // A birth differing in either part alone is another file's: try each
+        // part the filesystem reports.
+        let parts = [
+            (born.time.is_some(), false),
+            (false, born.generation.is_some()),
+        ];
+        for (time, generation) in parts.into_iter().filter(|&(t, g)| t || g) {
+            let (_dir, case) = committed().await;
+            let target = File::open(case.target()).unwrap();
+            let born = Birth::of(&target).unwrap();
+            let other = Birth {
+                time: born.time.map(|(s, n)| (if time { s - 1 } else { s }, n)),
+                generation: born
+                    .generation
+                    .map(|g| if generation { g.wrapping_add(1) } else { g }),
+            };
+            assert!(!other.matches(&target).unwrap());
+            rewrite(&case, &|record| {
+                record["born"] = serde_json::to_value(other).unwrap();
+            });
+            let recovered = recover(&case.journals(), open_plain).unwrap();
+            assert_eq!(recovered.discarded, 1, "{other:?}: {recovered:?}");
+            assert_eq!(
+                std::fs::read(case.target()).unwrap(),
+                CrashCase::old_contents()
+            );
+            assert_eq!(std::fs::read_dir(case.journals()).unwrap().count(), 0);
+        }
+
+        let (_dir, case) = committed().await;
+        rewrite(&case, &|record| {
+            record.as_object_mut().unwrap().remove("born");
+        });
+        let recovered = recover(&case.journals(), open_plain).unwrap();
+        assert_eq!(recovered.kept.len(), 1, "{recovered:?}");
+        assert_eq!(
+            std::fs::read(case.target()).unwrap(),
+            CrashCase::old_contents()
+        );
+        assert_eq!(std::fs::read_dir(case.journals()).unwrap().count(), 2);
     }
 
     #[tokio::test]
