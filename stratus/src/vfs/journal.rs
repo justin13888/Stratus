@@ -38,6 +38,14 @@
 //! place, and is refused where that fails too. The lease's next journal is
 //! made beside the one its record names.
 //!
+//! A failed commit is matched to a later one by its file's device and
+//! inode, which only name the file while it exists: once it is removed, a
+//! new file may be given the same inode. So the failed commit keeps its file
+//! open, which keeps the inode from being reused, until it is finished or
+//! its file is found removed (no name left, though the open file survives),
+//! when its record and journal are discarded, as recovery discards a write
+//! whose file is gone, and only then the file is closed.
+//!
 //! Where the filesystem could clone a file copy-on-write (a reflink), the
 //! journal is used all the same: a clone swapped in by rename would give the
 //! file a new inode, which changes its version, breaks its hard links and
@@ -83,6 +91,9 @@ const PENDING_SUFFIX: &str = ".commit.pending";
 struct Unfinished {
     /// The device and inode of the file it committed to.
     file: (u64, u64),
+    /// That file, kept open so its inode is never given to another file
+    /// while this commit is unfinished, and so its removal can be seen.
+    held: File,
     record: PathBuf,
     journal: PathBuf,
 }
@@ -388,6 +399,9 @@ impl Journal {
             ));
         }
         settle(file)?;
+        // Taken before the commit point, so a failure past it can always hold
+        // the file's inode (see `Unfinished::held`).
+        let held = file.try_clone()?;
         let meta = file.metadata()?;
         let record = Record {
             root: target.root.as_os_str().as_bytes().to_vec(),
@@ -435,6 +449,7 @@ impl Journal {
                 );
                 unfinished().push(Unfinished {
                     file: (record.dev, record.ino),
+                    held,
                     record: committed,
                     journal: self.path.clone(),
                 });
@@ -455,6 +470,9 @@ pub fn settle(file: &File) -> io::Result<()> {
     // Held throughout, so no other commit to `file` starts while the failed
     // one is finished.
     let mut unfinished = unfinished();
+    discard_removed(&mut unfinished);
+    // Every inode still matched here is held open, so `key` is the inode the
+    // failed commit wrote to, never a later file given it.
     while let Some(at) = unfinished.iter().position(|u| u.file == key) {
         if let Err(e) = finish_in_place(&unfinished[at], file) {
             error!(
@@ -489,8 +507,61 @@ fn finish_in_place(unfinished: &Unfinished, file: &File) -> io::Result<()> {
     }
     let journal = File::open(&unfinished.journal)?;
     apply(&journal, &record, file, &mut |_| {})?;
-    // The record goes first, and durably, as in recovery.
-    std::fs::remove_file(&unfinished.record)?;
+    release(unfinished)?;
+    info!(
+        "Finished the commit {:?}, which had failed past its commit point",
+        unfinished.record
+    );
+    Ok(())
+}
+
+/// Discard every failed commit whose file has been removed: no name is left
+/// for it, so nothing will read what it would write, and its record must not
+/// outlive it, or a new file given its inode would take the write, now or at
+/// the next start. Each is closed, freeing its inode, only once its record
+/// is durably gone; one whose record cannot be removed stays held, to try
+/// again at the next [`settle`].
+fn discard_removed(unfinished: &mut Vec<Unfinished>) {
+    unfinished.retain(|u| {
+        match u.held.metadata() {
+            Ok(meta) if meta.nlink() == 0 => {}
+            Ok(_) => return true,
+            Err(e) => {
+                warn!(
+                    "Cannot tell whether the file of the failed commit {:?} is removed: {}",
+                    u.record, e
+                );
+                return true;
+            }
+        }
+        match release(u) {
+            Ok(()) => {
+                warn!(
+                    "Discarded the commit {:?}, which had failed past its commit point: \
+                     its file is removed",
+                    u.record
+                );
+                false
+            }
+            Err(e) => {
+                error!(
+                    "Failed to discard the commit {:?}, whose file is removed: {}",
+                    u.record, e
+                );
+                true
+            }
+        }
+    });
+}
+
+/// Remove the record of the failed commit `unfinished`, durably, then its
+/// journal: a journal without a record is only ever discarded.
+fn release(unfinished: &Unfinished) -> io::Result<()> {
+    if let Err(e) = std::fs::remove_file(&unfinished.record)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
     sync_dir(unfinished.record.parent().unwrap_or_else(|| Path::new(".")))?;
     if let Err(e) = std::fs::remove_file(&unfinished.journal)
         && e.kind() != io::ErrorKind::NotFound
@@ -500,10 +571,6 @@ fn finish_in_place(unfinished: &Unfinished, file: &File) -> io::Result<()> {
             unfinished.journal, e
         );
     }
-    info!(
-        "Finished the commit {:?}, which had failed past its commit point",
-        unfinished.record
-    );
     Ok(())
 }
 
@@ -1100,6 +1167,164 @@ mod tests {
         assert_eq!(recovered, Recovered::default());
         assert_eq!(std::fs::read(&target_path).unwrap(), b"abcde567");
         settle(&writable).unwrap();
+    }
+
+    /// A commit that failed past its commit point to a file that is then
+    /// removed never lands on a new file: the removed file's inode is not
+    /// given to another while the failed commit holds it, and the next
+    /// commit discards it, record and journal, before freeing the inode, so
+    /// neither that commit, one to a file given the inode afterwards, nor the
+    /// next start replays it.
+    #[tokio::test]
+    async fn test_a_failed_commit_to_a_removed_file_never_replays_onto_its_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let journals = dir.path().join("journal");
+        let target_path = dir.path().join("file");
+        std::fs::write(&target_path, b"0123456789").unwrap();
+        let at = Target {
+            root: dir.path().to_path_buf(),
+            names: vec![b"file".to_vec()],
+        };
+        let listed = || {
+            let mut names: Vec<_> = std::fs::read_dir(&journals)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let inode = |file: &File| file.metadata().unwrap().ino();
+
+        let failed = Journal::create(&journals, "removed").unwrap();
+        failed.write_range(0, 3, frames(&[b"abc"])).await.unwrap();
+        let read_only = File::open(&target_path).unwrap();
+        let old = inode(&read_only);
+        assert!(
+            failed
+                .commit(&Ranges::covering([(0, 3)]), &read_only, 10, &at)
+                .is_err()
+        );
+        drop((failed, read_only));
+        assert_eq!(listed(), ["removed", "removed.commit"]);
+
+        // Trashed and purged while the server runs; files made after it
+        // never get its inode while the failed commit is unfinished. The
+        // failed commits are held process-wide, so a `settle` in a test
+        // running alongside would discard it and free the inode: none runs
+        // while this holds their lock.
+        let made: Vec<File> = {
+            let _no_settle = unfinished();
+            std::fs::remove_file(&target_path).unwrap();
+            let made: Vec<File> = (0..32)
+                .map(|i| {
+                    let path = dir.path().join(format!("new{i}"));
+                    std::fs::write(&path, b"zzzzzzzzzz").unwrap();
+                    OpenOptions::new().write(true).open(path).unwrap()
+                })
+                .collect();
+            assert!(made.iter().all(|file| inode(file) != old));
+            made
+        };
+
+        // The next commit, to any file, discards the failed one first.
+        let next = Journal::create(&journals, "next").unwrap();
+        next.write_range(9, 1, frames(&[b"y"])).await.unwrap();
+        let at_new = Target {
+            root: dir.path().to_path_buf(),
+            names: vec![b"new0".to_vec()],
+        };
+        next.commit(&Ranges::covering([(9, 10)]), &made[0], 10, &at_new)
+            .unwrap();
+        drop(next);
+        assert_eq!(listed(), Vec::<String>::new());
+        assert_eq!(
+            std::fs::read(dir.path().join("new0")).unwrap(),
+            b"zzzzzzzzzy"
+        );
+
+        // A file given the freed inode now, should one be, takes only its
+        // own writes, and nothing is left to replay at the next start.
+        std::fs::write(&target_path, b"0123456789").unwrap();
+        let reborn = OpenOptions::new().write(true).open(&target_path).unwrap();
+        settle(&reborn).unwrap();
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"0123456789");
+        assert_eq!(
+            recover(&journals, open_plain).unwrap(),
+            Recovered::default()
+        );
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"0123456789");
+    }
+
+    /// A failed commit to a removed file whose record cannot be removed stays
+    /// held, record, journal and open file alike, so its inode is never
+    /// freed while the record survives; a later commit to another file is not
+    /// held back by it, and the first [`settle`] that can remove the record
+    /// discards it.
+    #[tokio::test]
+    async fn test_a_removed_files_failed_commit_stays_held_until_its_record_is_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journals = dir.path().join("journal");
+        let target_path = dir.path().join("file");
+        std::fs::write(&target_path, b"0123456789").unwrap();
+        let other_path = dir.path().join("other");
+        std::fs::write(&other_path, b"0123456789").unwrap();
+        let other = OpenOptions::new().write(true).open(&other_path).unwrap();
+        let at = Target {
+            root: dir.path().to_path_buf(),
+            names: vec![b"file".to_vec()],
+        };
+        let listed = || {
+            let mut names: Vec<_> = std::fs::read_dir(&journals)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let record = journals.join("held.commit");
+        let held = || {
+            unfinished()
+                .iter()
+                .filter(|u| u.record == record)
+                .map(|u| u.held.metadata().unwrap().ino())
+                .collect::<Vec<_>>()
+        };
+        let set_mode = |mode| {
+            std::fs::set_permissions(&journals, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        let failed = Journal::create(&journals, "held").unwrap();
+        failed.write_range(0, 3, frames(&[b"abc"])).await.unwrap();
+        let read_only = File::open(&target_path).unwrap();
+        let old = read_only.metadata().unwrap().ino();
+        assert!(
+            failed
+                .commit(&Ranges::covering([(0, 3)]), &read_only, 10, &at)
+                .is_err()
+        );
+        drop((failed, read_only));
+        std::fs::remove_file(&target_path).unwrap();
+
+        // The journal directory refuses the record's removal: the failed
+        // commit is kept, still holding its file's inode, and another file's
+        // settle goes ahead.
+        set_mode(0o555);
+        let kept = settle(&other);
+        let after = (held(), listed());
+        set_mode(0o755);
+        kept.unwrap();
+        assert_eq!(
+            after,
+            (vec![old], vec!["held".into(), "held.commit".into()])
+        );
+
+        // Once the record can be removed, the next settle discards it all.
+        settle(&other).unwrap();
+        assert_eq!(held(), Vec::<u64>::new());
+        assert_eq!(listed(), Vec::<String>::new());
+        assert_eq!(std::fs::read(&other_path).unwrap(), b"0123456789");
     }
 
     /// A committed write whose file is gone, or was replaced by another under
