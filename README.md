@@ -96,8 +96,9 @@ Test with curl (the server speaks HTTP/2 over TLS only):
 ```bash
 curl -k --http2 https://localhost:8443/health
 # Refused with 401 without an access token; sign in as stratus/docs/authentication.md describes.
-curl -k --http2 https://localhost:8443/shares/files/listing
-curl -k --http2 -H "Authorization: Bearer $ACCESS_TOKEN" https://localhost:8443/shares/files/listing
+curl -k --http2 https://localhost:8443/shares/files/root
+# The root's node, with its ID; list it with /shares/files/nodes/$ID/children.
+curl -k --http2 -H "Authorization: Bearer $ACCESS_TOKEN" https://localhost:8443/shares/files/root
 ```
 
 

@@ -1,29 +1,26 @@
 //! The share endpoints.
 //!
-//! A share-relative path travels as one path parameter, so a `/` inside it is
-//! sent as `%2F`: kynos routes no catch-all, and one parameter is a path
-//! template the API document can state truthfully. The file API addressed by
-//! node IDs (`nodes`, #19) reads without paths, and is the only way to write
-//! (`nodes::writes`, #2), create directories, move, or delete into the trash
-//! (#8); these path endpoints only read. Nothing deletes by path: a delete
-//! moves the entry into the trash, through the node API.
+//! A share's entries are addressed by node ID only (`nodes`, #19): no
+//! operation takes a share-relative path. A client starts at the share's
+//! root and looks each entry up by one name at a time; reads, writes
+//! (`nodes::writes`, #2), new directories, moves, and deletes into the trash
+//! (#8) all name the entry by the ID it was given. What lives here is what
+//! every share operation shares: which share a caller may reach, the caller's
+//! own home, and the per-share request metrics.
 
-pub use directory::Listing;
-pub use file::AnyMedia;
 pub use state::ShareState;
 
 use std::path::PathBuf;
 
 use kynos::prelude::*;
-use kynos::response::range::served::{Conditions, Delivery};
-use tracing::{debug, error, warn};
+use tracing::{error, warn};
 
+use crate::auth::User;
 use crate::auth::user::{Home, claim_home};
-use crate::auth::{AccessToken, User};
 use crate::config::Share;
 use crate::errors::ShareError;
+use crate::vfs::Vfs;
 use crate::vfs::backend::LocalFs;
-use crate::vfs::{Vfs, VfsMetadata};
 use authz::Access;
 
 pub mod authz;
@@ -38,67 +35,11 @@ pub use grants::{list_grants, revoke_grant, set_grant};
 /// The share state handlers are given: shares on the local filesystem.
 pub type LocalShares = ShareState<LocalFs>;
 
-/// What `/shares/{share}/listing` captures.
+/// What a path naming only a share, such as `/shares/{share}/root`, captures.
 #[derive(Schema, PathParams)]
 pub struct ShareRoot {
     /// The share's configured name.
     pub share: String,
-}
-
-/// What a share entry's path captures.
-#[derive(Schema, PathParams)]
-pub struct SharedPath {
-    /// The share's configured name.
-    pub share: String,
-    /// The entry's path relative to the share root, with each `/` sent as
-    /// `%2F`.
-    pub path: String,
-}
-
-/// Lists the root directory of a share.
-#[kynos::get("/shares/{share}/listing")]
-pub async fn list_share_root(
-    Auth(caller): Auth<AccessToken>,
-    Inject(state): Inject<LocalShares>,
-    Path(root): Path<ShareRoot>,
-) -> Result<Json<Listing>, ShareError> {
-    let result = list(&state, &caller.user, &root.share, "").await;
-    record_share_request(&state, &root.share, 0, result.is_ok());
-    result.map(Json)
-}
-
-/// Lists a directory inside a share.
-#[kynos::get("/shares/{share}/listing/{path}")]
-pub async fn list_share_directory(
-    Auth(caller): Auth<AccessToken>,
-    Inject(state): Inject<LocalShares>,
-    Path(entry): Path<SharedPath>,
-) -> Result<Json<Listing>, ShareError> {
-    let result = list(&state, &caller.user, &entry.share, &entry.path).await;
-    record_share_request(&state, &entry.share, 0, result.is_ok());
-    result.map(Json)
-}
-
-/// Downloads a file from a share.
-///
-/// Honours `Range` for a single range, and the conditional request fields.
-/// A `HEAD` is answered by this operation without its content.
-// No separate `head` operation is declared: kynos describes a derived HEAD
-// with no content at all, while the answer still names its `Content-Type`.
-#[kynos::get("/shares/{share}/entries/{path}")]
-pub async fn get_entry(
-    Auth(caller): Auth<AccessToken>,
-    Inject(state): Inject<LocalShares>,
-    Path(entry): Path<SharedPath>,
-    conditions: Conditions,
-) -> Result<Delivery<AnyMedia>, ShareError> {
-    let result = read(&state, &caller.user, &entry.share, &entry.path, &conditions).await;
-    let bytes_served = match &result {
-        Ok((len, _)) => *len,
-        Err(_) => 0,
-    };
-    record_share_request(&state, &entry.share, bytes_served, result.is_ok());
-    result.map(|(_, delivery)| delivery)
 }
 
 /// The share label a request is counted under: the configured name it
@@ -265,105 +206,6 @@ async fn canonical_root<V: Vfs>(vfs: &V, share: &Share) -> Result<PathBuf, Share
     })
 }
 
-/// An existing entry of a share, resolved and checked to lie inside it.
-struct Resolved {
-    /// The entry with every symlink in its parents resolved.
-    path: PathBuf,
-    /// What the entry is: never a symlink.
-    metadata: VfsMetadata,
-}
-
-/// Resolve `file_path` inside the share, refusing anything that escapes it.
-async fn resolve_existing<V: Vfs>(
-    vfs: &V,
-    share: &Share,
-    file_path: &str,
-) -> Result<Resolved, ShareError> {
-    let requested_path = vfs.join(&share.path, file_path);
-    let canonical_share_path = canonical_root(vfs, share).await?;
-
-    let metadata = vfs.metadata(&requested_path).await.map_err(|e| {
-        warn!("Failed to get metadata for {:?}: {}", requested_path, e);
-        ShareError::PathNotFound
-    })?;
-
-    // A symlink is never served: adoption reports and refuses them (#18).
-    if metadata.is_symlink {
-        warn!("Symlink access denied: {:?}", requested_path);
-        return Err(ShareError::Forbidden("the path is a symlink"));
-    }
-
-    // A symlinked directory earlier in the path must still resolve inside
-    // the share.
-    let is_within_base = vfs
-        .validate_path_within_base(&requested_path, &canonical_share_path)
-        .await
-        .map_err(|e| {
-            warn!("Failed to validate path {:?}: {}", requested_path, e);
-            ShareError::Internal
-        })?;
-    if !is_within_base {
-        warn!(
-            "Path traversal attempt detected: {:?} escapes {:?}",
-            requested_path, canonical_share_path
-        );
-        return Err(ShareError::Forbidden("the path leaves the share"));
-    }
-
-    let path = vfs.canonicalize(&requested_path).await.map_err(|e| {
-        warn!("Failed to canonicalize {:?}: {}", requested_path, e);
-        ShareError::PathNotFound
-    })?;
-
-    Ok(Resolved { path, metadata })
-}
-
-/// List the directory at `file_path` in the share.
-async fn list<V: Vfs>(
-    state: &ShareState<V>,
-    user: &User,
-    share_name: &str,
-    file_path: &str,
-) -> Result<Listing, ShareError> {
-    debug!("Listing share '{}' path '{}'", share_name, file_path);
-    let share = &authorized_share(state, user, share_name, Access::Read).await?;
-
-    let start = std::time::Instant::now();
-    let resolved = resolve_existing(&state.vfs, share, file_path).await?;
-    crate::metrics::record_file_operation("metadata", start.elapsed());
-
-    if !resolved.metadata.is_dir {
-        return Err(ShareError::WrongKind(
-            "the path names a file, not a directory",
-        ));
-    }
-    directory::list_directory(&resolved.path, &state.vfs).await
-}
-
-/// Read the file at `file_path` in the share, returning its length too.
-async fn read<V: Vfs>(
-    state: &ShareState<V>,
-    user: &User,
-    share_name: &str,
-    file_path: &str,
-    conditions: &Conditions,
-) -> Result<(u64, Delivery<AnyMedia>), ShareError> {
-    debug!("Serving share '{}' path '{}'", share_name, file_path);
-    let share = &authorized_share(state, user, share_name, Access::Read).await?;
-
-    let start = std::time::Instant::now();
-    let resolved = resolve_existing(&state.vfs, share, file_path).await?;
-    crate::metrics::record_file_operation("metadata", start.elapsed());
-
-    if resolved.metadata.is_dir {
-        return Err(ShareError::WrongKind(
-            "the path names a directory, not a file",
-        ));
-    }
-    let delivery = file::serve_file(&resolved.path, conditions, &state.vfs).await?;
-    Ok((resolved.metadata.len, delivery))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -454,17 +296,79 @@ mod tests {
         HashMap::from([(name.to_string(), share_at(dir))])
     }
 
+    /// A node as the API describes it, as far as these tests read it.
     #[derive(serde::Deserialize)]
-    struct Named {
+    struct Got {
+        id: String,
         name: String,
     }
 
     fn listed_names(response: &TestResponse) -> Vec<String> {
         response
-            .json_at::<Vec<Named>>("/entries")
+            .json_at::<Vec<Got>>("/entries")
             .into_iter()
             .map(|e| e.name)
             .collect()
+    }
+
+    /// Send `GET uri` with `token`, or with the client's own default header
+    /// where there is none.
+    async fn get(client: &TestClient<crate::App>, uri: &str, token: Option<&str>) -> TestResponse {
+        let request = client.get(uri);
+        match token {
+            Some(token) => request.bearer(token),
+            None => request,
+        }
+        .send()
+        .await
+    }
+
+    /// The ID of the node `names` lead to from the root of `share`, looked
+    /// up one name at a time, or the status of the first request that did
+    /// not answer 200.
+    async fn resolve(
+        client: &TestClient<crate::App>,
+        share: &str,
+        token: Option<&str>,
+        names: &[&str],
+    ) -> Result<String, StatusCode> {
+        let response = get(client, &format!("/shares/{share}/root"), token).await;
+        if response.status() != StatusCode::OK {
+            return Err(response.status());
+        }
+        let mut id = response.json::<Got>().id;
+        for name in names {
+            let uri = format!("/shares/{share}/nodes/{id}/children/{name}");
+            let response = get(client, &uri, token).await;
+            if response.status() != StatusCode::OK {
+                return Err(response.status());
+            }
+            id = response.json::<Got>().id;
+        }
+        Ok(id)
+    }
+
+    /// `GET` the node `names` lead to in `share`, with `suffix` (such as
+    /// `/content` or `/children`) after its ID.
+    async fn get_node(
+        client: &TestClient<crate::App>,
+        share: &str,
+        token: Option<&str>,
+        names: &[&str],
+        suffix: &str,
+    ) -> TestResponse {
+        let id = resolve(client, share, token, names).await.unwrap();
+        get(
+            client,
+            &format!("/shares/{share}/nodes/{id}{suffix}"),
+            token,
+        )
+        .await
+    }
+
+    /// A node ID no share has issued.
+    fn unissued_id() -> String {
+        nodes::index::NodeId::random().to_string()
     }
 
     // ---- Unknown shares, and callers without a token ----
@@ -473,7 +377,12 @@ mod tests {
     async fn test_unknown_share_is_not_found() {
         let client = alice(HashMap::new());
         client
-            .get("/shares/noexist/entries/file.txt")
+            .get("/shares/noexist/root")
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        client
+            .get(&format!("/shares/noexist/nodes/{}/content", unissued_id()))
             .send()
             .await
             .assert_status(StatusCode::NOT_FOUND);
@@ -495,11 +404,11 @@ mod tests {
             runtime.block_on(async {
                 let client = alice(one_share("known", dir.path()));
                 for uri in [
-                    "/shares/known/listing",
-                    "/shares/unknown-a/listing",
-                    "/shares/unknown-b/entries/f.txt",
+                    "/shares/known/root".to_string(),
+                    "/shares/unknown-a/root".to_string(),
+                    format!("/shares/unknown-b/nodes/{}/content", unissued_id()),
                 ] {
-                    client.get(uri).send().await;
+                    client.get(&uri).send().await;
                 }
             });
         });
@@ -515,24 +424,24 @@ mod tests {
         std::fs::write(dir.path().join("secret.txt"), "data").unwrap();
         let client = anonymous(one_share("private", dir.path()));
         client
-            .get("/shares/private/listing")
+            .get("/shares/private/root")
             .send()
             .await
             .assert_status(StatusCode::UNAUTHORIZED)
             .assert_header("www-authenticate", "Bearer");
         client
-            .get("/shares/private/entries/secret.txt")
+            .get(&format!("/shares/private/nodes/{}/content", unissued_id()))
             .send()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
         // An unknown share is not revealed either.
         client
-            .get("/shares/noexist/listing")
+            .get("/shares/noexist/root")
             .send()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
         client
-            .get("/shares/private/listing")
+            .get("/shares/private/root")
             .bearer("stratus_at_not-a-token")
             .send()
             .await
@@ -562,36 +471,43 @@ mod tests {
         let root = server.sign_in("root", &["admins"]);
         let client = &server.client;
 
-        let listing = client
-            .get("/shares/home/listing")
-            .bearer(&alice)
-            .send()
-            .await;
+        let listing = get_node(client, "home", Some(&alice), &[], "/children").await;
         listing.assert_status(StatusCode::OK);
         assert!(listed_names(&listing).is_empty());
         assert!(dir.path().join("alice").is_dir());
         std::fs::write(dir.path().join("alice/notes.txt"), "mine").unwrap();
-        let read = client
-            .get("/shares/home/entries/notes.txt")
-            .bearer(&alice)
-            .send()
-            .await;
+        let notes = resolve(client, "home", Some(&alice), &["notes.txt"])
+            .await
+            .unwrap();
+        let read = get(
+            client,
+            &format!("/shares/home/nodes/{notes}/content"),
+            Some(&alice),
+        )
+        .await;
         read.assert_status(StatusCode::OK);
         assert_eq!(read.text(), "mine");
 
         for other in [&bob, &root] {
-            client
-                .get("/shares/home/entries/notes.txt")
-                .bearer(other)
-                .send()
-                .await
-                .assert_status(StatusCode::NOT_FOUND);
-            client
-                .get("/shares/home/entries/..%2Falice%2Fnotes.txt")
-                .bearer(other)
-                .send()
-                .await
-                .assert_status(StatusCode::FORBIDDEN);
+            // Their own home holds no such file, a name cannot climb out of
+            // it, and alice's ID is unknown in it.
+            assert_eq!(
+                resolve(client, "home", Some(other), &["notes.txt"]).await,
+                Err(StatusCode::NOT_FOUND)
+            );
+            for climb in ["..", "..%2Falice%2Fnotes.txt"] {
+                assert_eq!(
+                    resolve(client, "home", Some(other), &[climb]).await,
+                    Err(StatusCode::BAD_REQUEST)
+                );
+            }
+            get(
+                client,
+                &format!("/shares/home/nodes/{notes}/content"),
+                Some(other),
+            )
+            .await
+            .assert_status(StatusCode::GONE);
         }
         assert!(dir.path().join("alice/notes.txt").exists());
         assert!(dir.path().join("bob").is_dir());
@@ -626,7 +542,7 @@ mod tests {
             let token = server.sign_in(username, &[]);
             server
                 .client
-                .get("/shares/home/listing")
+                .get("/shares/home/root")
                 .bearer(&token)
                 .send()
                 .await
@@ -647,7 +563,7 @@ mod tests {
         let eve = server.sign_in("eve", &[]);
         server
             .client
-            .get("/shares/home/listing")
+            .get("/shares/home/root")
             .bearer(&eve)
             .send()
             .await
@@ -665,7 +581,7 @@ mod tests {
         let alice = server.sign_in("alice", &[]);
         server
             .client
-            .get("/shares/home/listing")
+            .get("/shares/home/root")
             .bearer(&alice)
             .send()
             .await
@@ -687,43 +603,30 @@ mod tests {
         let root = server.sign_in("root", &["admins"]);
         let client = &server.client;
 
-        let unknown = client
-            .get("/shares/noexist/listing")
-            .bearer(&alice)
-            .send()
-            .await;
-        unknown.assert_status(StatusCode::NOT_FOUND);
-        let hidden = client
-            .get("/shares/private/listing")
-            .bearer(&alice)
-            .send()
-            .await;
-        hidden.assert_status(StatusCode::NOT_FOUND);
-        assert_eq!(
-            hidden.text().replace("private", "noexist"),
-            unknown.text(),
-            "an ungranted share is told apart from an unknown one"
-        );
-        client
-            .get("/shares/private/entries/secret.txt")
-            .bearer(&alice)
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
+        for suffix in [
+            "root".to_string(),
+            format!("nodes/{}/content", unissued_id()),
+        ] {
+            let unknown = get(client, &format!("/shares/noexist/{suffix}"), Some(&alice)).await;
+            unknown.assert_status(StatusCode::NOT_FOUND);
+            let hidden = get(client, &format!("/shares/private/{suffix}"), Some(&alice)).await;
+            hidden.assert_status(StatusCode::NOT_FOUND);
+            assert_eq!(
+                hidden.text().replace("private", "noexist"),
+                unknown.text(),
+                "an ungranted share is told apart from an unknown one"
+            );
+        }
         assert!(dir.path().join("secret.txt").exists());
 
-        let as_admin = client
-            .get("/shares/private/entries/secret.txt")
-            .bearer(&root)
-            .send()
-            .await;
+        let as_admin = get_node(client, "private", Some(&root), &["secret.txt"], "/content").await;
         as_admin.assert_status(StatusCode::OK);
         assert_eq!(as_admin.text(), "data");
         client.assert_conformance();
     }
 
     /// Read lets a caller list and download. That it writes nothing is the
-    /// node API's to show: no path endpoint writes.
+    /// write operations' tests to show (`nodes::writes`).
     #[tokio::test]
     async fn test_read_grant_lists_and_downloads() {
         let dir = tempfile::tempdir().unwrap();
@@ -733,18 +636,12 @@ mod tests {
         grant(&server.auth, "docs", "user:alice", Access::Read);
         let client = &server.client;
 
-        client
-            .get("/shares/docs/listing")
-            .bearer(&alice)
-            .send()
-            .await
-            .assert_status(StatusCode::OK);
-        client
-            .get("/shares/docs/entries/keep.txt")
-            .bearer(&alice)
-            .send()
-            .await
-            .assert_status(StatusCode::OK);
+        let listing = get_node(client, "docs", Some(&alice), &[], "/children").await;
+        listing.assert_status(StatusCode::OK);
+        assert_eq!(listed_names(&listing), ["keep.txt"]);
+        let read = get_node(client, "docs", Some(&alice), &["keep.txt"], "/content").await;
+        read.assert_status(StatusCode::OK);
+        assert_eq!(read.text(), "kept");
         client.assert_conformance();
     }
 
@@ -758,7 +655,7 @@ mod tests {
         let bob = server.sign_in("bob", &[]);
         let client = &server.client;
         let status = |token: String| {
-            let request = client.get("/shares/docs/listing").bearer(&token);
+            let request = client.get("/shares/docs/root").bearer(&token);
             async move { request.send().await.status() }
         };
 
@@ -787,22 +684,25 @@ mod tests {
 
     // ---- Reads ----
 
+    /// A listing is JSON, and names every entry, dot files included: nothing
+    /// is filtered by name.
     #[tokio::test]
     async fn test_listing_is_json() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("readme.md"), "# hi").unwrap();
+        std::fs::write(dir.path().join(".hidden"), "secret").unwrap();
         std::fs::create_dir(dir.path().join("docs")).unwrap();
         std::fs::write(dir.path().join("docs/guide.md"), "guide").unwrap();
         let client = alice(one_share("docs", dir.path()));
 
-        let root = client.get("/shares/docs/listing").send().await;
+        let root = get_node(&client, "docs", None, &[], "/children").await;
         root.assert_status(StatusCode::OK)
             .assert_content_type("application/json");
-        assert_eq!(listed_names(&root), ["docs", "readme.md"]);
-        assert_eq!(root.json_at::<String>("/entries/0/kind"), "directory");
-        assert_eq!(root.json_at::<u64>("/entries/1/size"), 4);
+        assert_eq!(listed_names(&root), [".hidden", "docs", "readme.md"]);
+        assert_eq!(root.json_at::<String>("/entries/1/kind"), "directory");
+        assert_eq!(root.json_at::<u64>("/entries/2/size"), 4);
 
-        let nested = client.get("/shares/docs/listing/docs").send().await;
+        let nested = get_node(&client, "docs", None, &["docs"], "/children").await;
         nested.assert_status(StatusCode::OK);
         assert_eq!(listed_names(&nested), ["guide.md"]);
         client.assert_conformance();
@@ -814,177 +714,146 @@ mod tests {
         std::fs::write(dir.path().join("file.txt"), "f").unwrap();
         std::fs::create_dir(dir.path().join("dir")).unwrap();
         let client = alice(one_share("s", dir.path()));
-        client
-            .get("/shares/s/entries/dir")
-            .send()
+        get_node(&client, "s", None, &["dir"], "/content")
             .await
             .assert_status(StatusCode::CONFLICT);
-        client
-            .get("/shares/s/listing/file.txt")
-            .send()
+        get_node(&client, "s", None, &["file.txt"], "/children")
             .await
             .assert_status(StatusCode::CONFLICT);
         client.assert_conformance();
     }
 
+    /// A nested file is reached one name at a time: a name holding an
+    /// encoded separator is refused, and a literal one reaches no route.
     #[tokio::test]
-    async fn test_encoded_separator_reaches_nested_file() {
+    async fn test_nested_file_is_reached_one_name_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub/nested.txt"), "nested").unwrap();
         let client = alice(one_share("s", dir.path()));
-        let response = client
-            .get("/shares/s/entries/sub%2Fnested.txt")
-            .send()
-            .await;
+        let response = get_node(&client, "s", None, &["sub", "nested.txt"], "/content").await;
         response.assert_status(StatusCode::OK);
         assert_eq!(response.text(), "nested");
-        // A literal `/` is no part of one path parameter: no route matches.
-        client
-            .get("/shares/s/entries/sub/nested.txt")
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
+
+        let root = resolve(&client, "s", None, &[]).await.unwrap();
+        get(
+            &client,
+            &format!("/shares/s/nodes/{root}/children/sub%2Fnested.txt"),
+            None,
+        )
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+        client.assert_conformance();
+        get(
+            &client,
+            &format!("/shares/s/nodes/{root}/children/sub/nested.txt"),
+            None,
+        )
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
     }
 
+    /// A download names its type and length and dates itself; ranges and
+    /// conditional reads are `nodes::tests::test_ranged_and_conditional_reads`.
     #[tokio::test]
-    async fn test_file_download_headers_and_ranges() {
+    async fn test_file_download_headers() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("data.txt"), "abcdefghij").unwrap();
         std::fs::write(dir.path().join("index.html"), "<h1>hi</h1>").unwrap();
         std::fs::write(dir.path().join("blob.unknownext123"), "blob").unwrap();
         let client = alice(one_share("s", dir.path()));
 
-        let whole = client.get("/shares/s/entries/data.txt").send().await;
-        whole
+        get_node(&client, "s", None, &["data.txt"], "/content")
+            .await
             .assert_status(StatusCode::OK)
             .assert_header("accept-ranges", "bytes")
             .assert_header("content-length", "10")
             .assert_content_type("text/plain")
             .assert_has_header("etag")
             .assert_has_header("last-modified");
-        let etag = whole.header("etag").unwrap().to_string();
-
-        let part = client
-            .get("/shares/s/entries/data.txt")
-            .header("range", "bytes=0-4")
-            .send()
-            .await;
-        part.assert_status(StatusCode::PARTIAL_CONTENT)
-            .assert_part(0, 4, 10);
-        assert_eq!(part.text(), "abcde");
-
-        client
-            .get("/shares/s/entries/data.txt")
-            .header("range", "bytes=100-200")
-            .send()
-            .await
-            .assert_status(StatusCode::RANGE_NOT_SATISFIABLE);
-
-        client
-            .get("/shares/s/entries/data.txt")
-            .header("if-none-match", &etag)
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_MODIFIED);
-
-        client
-            .get("/shares/s/entries/index.html")
-            .send()
+        get_node(&client, "s", None, &["index.html"], "/content")
             .await
             .assert_content_type("text/html");
-        client
-            .get("/shares/s/entries/blob.unknownext123")
-            .send()
+        get_node(&client, "s", None, &["blob.unknownext123"], "/content")
             .await
             .assert_content_type("application/octet-stream");
 
-        client
-            .head("/shares/s/entries/data.txt")
-            .send()
-            .await
-            .assert_status(StatusCode::OK)
-            .assert_header("content-length", "10");
-
-        client
-            .get("/shares/s/entries/missing.txt")
-            .send()
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
+        assert_eq!(
+            resolve(&client, "s", None, &["missing.txt"]).await,
+            Err(StatusCode::NOT_FOUND)
+        );
         client.assert_conformance();
     }
 
+    /// No operation takes a share-relative path: the path routes are gone,
+    /// for every method, and a delete goes through the node API, into the
+    /// trash.
     #[tokio::test]
-    async fn test_symlink_outside_share_denied() {
-        let share_dir = tempfile::tempdir().unwrap();
-        let target_dir = tempfile::tempdir().unwrap();
-        std::fs::write(target_dir.path().join("secret.txt"), "outside").unwrap();
-        std::os::unix::fs::symlink(target_dir.path(), share_dir.path().join("link")).unwrap();
-
-        let client = alice(one_share("share", share_dir.path()));
-        client
-            .get("/shares/share/entries/link%2Fsecret.txt")
-            .send()
-            .await
-            .assert_status(StatusCode::FORBIDDEN);
-    }
-
-    /// Nothing deletes by path: a delete goes through the node API, into
-    /// the trash.
-    #[tokio::test]
-    async fn test_nothing_deletes_by_path() {
+    async fn test_no_operation_takes_a_path() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("keep.txt"), "kept").unwrap();
         let client = alice(one_share("rw", dir.path()));
-        let response = client.delete("/shares/rw/entries/keep.txt").send().await;
-        assert!(
-            response.status() == StatusCode::METHOD_NOT_ALLOWED
-                || response.status() == StatusCode::NOT_FOUND,
-            "{}",
-            response.status()
-        );
-        assert!(dir.path().join("keep.txt").exists());
+        for response in [
+            client.get("/shares/rw/listing").send().await,
+            client.get("/shares/rw/listing/keep.txt").send().await,
+            client.get("/shares/rw/entries/keep.txt").send().await,
+            client.head("/shares/rw/entries/keep.txt").send().await,
+            client.put("/shares/rw/entries/keep.txt").send().await,
+            client.delete("/shares/rw/entries/keep.txt").send().await,
+        ] {
+            assert!(
+                response.status() == StatusCode::METHOD_NOT_ALLOWED
+                    || response.status() == StatusCode::NOT_FOUND,
+                "{}",
+                response.status()
+            );
+        }
+        assert_eq!(std::fs::read(dir.path().join("keep.txt")).unwrap(), b"kept");
     }
 
     // ---- Regressions found by the path properties below ----
 
-    /// Send `GET uri` as alice to a writable share over `fx.share`.
-    async fn send_to_fixture(fx: &crate::path_props::Fixture, uri: &str) -> StatusCode {
+    /// No symlink is served, wherever it points: one escaping the share,
+    /// one into its parent, and one that stays inside it are all names the
+    /// share does not hold.
+    #[tokio::test]
+    async fn test_symlinks_are_never_reached() {
+        let fx = crate::path_props::Fixture::new();
         let client = alice(one_share("s", &fx.share));
-        let status = client.get(uri).send().await.status();
+        for names in [
+            &["escape_file"][..],
+            &["escape"],
+            &["escape", "outside-secret.txt"],
+            &["dangling"],
+            &["up"],
+            &["inner_link"],
+            &["inner_link", "nested.txt"],
+        ] {
+            assert_eq!(
+                resolve(&client, "s", None, names).await,
+                Err(StatusCode::NOT_FOUND),
+                "{names:?}"
+            );
+        }
+        // Nor is one reached through a name that carries a path.
+        let root = resolve(&client, "s", None, &[]).await.unwrap();
+        for name in [
+            "escape%2Foutside-secret.txt",
+            "up%2Foutside%2Foutside-secret.txt",
+            "inner_link%2F..%2F..%2Foutside%2Foutside-secret.txt",
+        ] {
+            get(
+                &client,
+                &format!("/shares/s/nodes/{root}/children/{name}"),
+                None,
+            )
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        }
         client.assert_conformance();
-        status
     }
 
-    #[tokio::test]
-    async fn test_get_escaping_symlinks_denied() {
-        for uri in [
-            "/shares/s/entries/escape_file",
-            "/shares/s/entries/escape%2Foutside-secret.txt",
-            "/shares/s/listing/escape",
-            "/shares/s/entries/up%2Foutside%2Foutside-secret.txt",
-            "/shares/s/entries/inner_link%2F..%2F..%2Foutside%2Foutside-secret.txt",
-        ] {
-            let fx = crate::path_props::Fixture::new();
-            let status = send_to_fixture(&fx, uri).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
-        }
-    }
-
-    /// A symlink is never served, even one that stays inside the share.
-    #[tokio::test]
-    async fn test_get_symlink_inside_share_denied() {
-        for uri in [
-            "/shares/s/listing/inner_link",
-            "/shares/s/entries/inner_link",
-        ] {
-            let fx = crate::path_props::Fixture::new();
-            let status = send_to_fixture(&fx, uri).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
-        }
-    }
-
-    // ---- Property tests: path parsing and resolution ----
+    // ---- Property tests: names and resolution ----
 
     mod path_properties {
         use proptest::prelude::*;
@@ -995,9 +864,9 @@ mod tests {
             snapshot, uri_spelling,
         };
 
-        /// The same spelling with every separator encoded: one path
-        /// parameter carries the whole share-relative path, so a literal `/`
-        /// would only reach no route at all.
+        /// The same spelling with every separator encoded, so the whole path
+        /// travels as one name parameter: a literal `/` would only reach no
+        /// route at all.
         fn in_one_parameter(spelling: &UriSpelling) -> UriSpelling {
             UriSpelling {
                 separators: spelling
@@ -1010,19 +879,22 @@ mod tests {
         }
 
         proptest! {
+            // Each case sends several requests, a lookup per name, and each
+            // lookup commits to the node index: 128 cases send about as many
+            // requests as 512 single-request cases did on the path routes.
             #![proptest_config(ProptestConfig {
-                cases: 512,
+                cases: 128,
                 failure_persistence: None,
                 ..ProptestConfig::default()
             })]
 
-            /// Whatever path a writer sends, with any spelling of separators
-            /// and dots: nothing outside the share is read; a read leaves the
-            /// share as it was; and every response is one the API document
-            /// declares.
+            /// Whatever names a reader sends, one lookup at a time or a whole
+            /// path as one name, with any spelling of separators and dots,
+            /// and then reads or lists what they reach: nothing outside the
+            /// share is read; a read leaves the share as it was; and every
+            /// response is one the API document declares.
             #[test]
             fn requests_never_escape_the_share(
-                method in 0u8..2,
                 segs in segments(),
                 spelling in uri_spelling(),
             ) {
@@ -1032,31 +904,55 @@ mod tests {
                 let root_before = fx.root_entries();
 
                 let client = alice(one_share("s", &fx.share));
-                let encoded = encode_uri_path(&segs, &in_one_parameter(&spelling));
-                let (status, body) = tokio::runtime::Builder::new_current_thread()
+                let whole = encode_uri_path(&segs, &in_one_parameter(&spelling));
+                let names: Vec<String> = segs
+                    .iter()
+                    .map(|seg| encode_uri_path(std::slice::from_ref(seg), &spelling))
+                    .collect();
+                let answers = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
                     .block_on(async {
-                        let response = match method {
-                            0 => client.get(&format!("/shares/s/entries/{encoded}")).send().await,
-                            _ => client.get(&format!("/shares/s/listing/{encoded}")).send().await,
-                        };
-                        (response.status(), String::from_utf8_lossy(response.bytes()).into_owned())
+                        let root = resolve(&client, "s", None, &[]).await.unwrap();
+                        let mut sent = vec![
+                            get(&client, &format!("/shares/s/nodes/{root}/children/{whole}"), None).await,
+                        ];
+                        let mut id = root;
+                        for name in &names {
+                            let response =
+                                get(&client, &format!("/shares/s/nodes/{id}/children/{name}"), None).await;
+                            let found = response.status() == StatusCode::OK;
+                            if found {
+                                id = response.json::<Got>().id;
+                            }
+                            sent.push(response);
+                            if !found {
+                                break;
+                            }
+                        }
+                        for suffix in ["content", "children"] {
+                            sent.push(get(&client, &format!("/shares/s/nodes/{id}/{suffix}"), None).await);
+                        }
+                        sent.iter()
+                            .map(|r| (r.status(), String::from_utf8_lossy(r.bytes()).into_owned()))
+                            .collect::<Vec<_>>()
                     });
-                // An empty path matches no route; the router's own 404
+                // An empty name matches no route; the router's own 404
                 // describes no operation to conform to.
-                if !encoded.is_empty() {
+                if !whole.is_empty() && names.iter().all(|name| !name.is_empty()) {
                     client.assert_conformance();
                 }
 
-                prop_assert_eq!(snapshot(&fx.outside), outside_before, "outside changed ({})", status);
-                prop_assert_eq!(fx.root_entries(), root_before, "entry created beside the share ({})", status);
-                prop_assert!(fx.share.is_dir(), "share root removed ({})", status);
-                if status.is_success() {
-                    prop_assert!(!body.contains(OUTSIDE_CONTENT), "outside file served ({})", status);
-                    prop_assert!(!body.contains(OUTSIDE_NAME), "outside directory listed ({})", status);
+                for (status, body) in &answers {
+                    if status.is_success() {
+                        prop_assert!(!body.contains(OUTSIDE_CONTENT), "outside file served ({})", status);
+                        prop_assert!(!body.contains(OUTSIDE_NAME), "outside directory listed ({})", status);
+                    }
                 }
+                prop_assert_eq!(snapshot(&fx.outside), outside_before, "outside changed");
+                prop_assert_eq!(fx.root_entries(), root_before, "entry created beside the share");
+                prop_assert!(fx.share.is_dir(), "share root removed");
                 prop_assert_eq!(snapshot(&fx.share), share_before, "read changed the share");
             }
         }

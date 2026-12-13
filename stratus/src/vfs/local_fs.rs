@@ -32,12 +32,7 @@ impl LocalFile {
     }
 }
 
-impl VfsFile for LocalFile {
-    async fn size(&self) -> Result<u64, VfsError> {
-        let metadata = self.file.metadata().await?;
-        Ok(metadata.len())
-    }
-}
+impl VfsFile for LocalFile {}
 
 impl AsyncRead for LocalFile {
     fn poll_read(

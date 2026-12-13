@@ -30,10 +30,7 @@ pub struct VfsEntry {
 }
 
 /// A file handle that can be read and seeked
-pub trait VfsFile: AsyncRead + AsyncSeek + Unpin + Send {
-    /// Get the size of the file
-    fn size(&self) -> impl Future<Output = Result<u64, VfsError>> + Send;
-}
+pub trait VfsFile: AsyncRead + AsyncSeek + Unpin + Send {}
 
 /// Virtual File System trait that abstracts filesystem operations
 ///

@@ -62,13 +62,6 @@ fn describe_metrics() {
     describe_counter!("share_bytes_served_total", "Total bytes served per share");
     describe_counter!("share_errors_total", "Total number of errors per share");
 
-    // File operation metrics
-    describe_counter!("file_operations_total", "Total number of file operations");
-    describe_histogram!(
-        "file_operation_duration_seconds",
-        "File operation latency in seconds"
-    );
-
     debug!("Metrics descriptions registered");
 }
 
@@ -182,32 +175,9 @@ pub fn record_share_request(share_name: &str, bytes_served: u64, success: bool) 
     }
 }
 
-/// Record a file operation metric
-pub fn record_file_operation(operation: &str, duration: std::time::Duration) {
-    counter!(
-        "file_operations_total",
-        "operation" => operation.to_string(),
-    )
-    .increment(1);
-
-    histogram!(
-        "file_operation_duration_seconds",
-        "operation" => operation.to_string(),
-    )
-    .record(duration.as_secs_f64());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn test_record_file_operation_does_not_panic() {
-        record_file_operation("read_metadata", Duration::from_millis(5));
-        record_file_operation("open", Duration::from_millis(1));
-        record_file_operation("read_directory", Duration::from_micros(200));
-    }
 
     #[test]
     fn test_record_share_request_does_not_panic() {
