@@ -3,7 +3,7 @@ members = ["stratus", "stratus-client"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-alpha"
 edition = "2024"
 
 [workspace.dependencies]
