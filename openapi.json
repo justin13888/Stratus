@@ -3014,7 +3014,7 @@
             "type": "string"
           },
           "parent": {
-            "description": "The ID of the directory now indexed where it was deleted from, which\nit is restored into unless another is asked for; absent where nothing\nis indexed there any more (the directory was deleted or moved away).",
+            "description": "The ID of the directory now where it was deleted from, which it is\nrestored into unless another is asked for; absent where no directory\nis there any more (it was deleted or moved away), and a restore then\nneeds a directory chosen. Both read the filesystem: as of the listing,\nit is present exactly when a restore with no directory chosen would\nnot answer `original-location-gone`.",
             "type": [
               "string",
               "null"
