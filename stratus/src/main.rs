@@ -170,9 +170,6 @@ pub fn router(middleware: &middleware::MiddlewareConfig) -> Result<Sealed<App>> 
             auth::me,
             auth::list_sessions,
             auth::revoke_session,
-            shares::list_share_root,
-            shares::list_share_directory,
-            shares::get_entry,
             shares::nodes::get_root,
             shares::nodes::get_node,
             shares::nodes::list_children,
@@ -1122,6 +1119,18 @@ mod tests {
         sender
     }
 
+    /// The `id` of the node `request` describes, sent on `sender`.
+    async fn node_id(
+        sender: &mut hyper::client::conn::http2::SendRequest<Empty<bytes::Bytes>>,
+        request: hyper::Request<Empty<bytes::Bytes>>,
+    ) -> String {
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let node: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        node["id"].as_str().unwrap().to_string()
+    }
+
     fn write_certificate(dir: &Path) {
         let (cert, key) = crate::tls::tests::self_signed();
         std::fs::write(dir.join("cert.pem"), cert).unwrap();
@@ -1258,14 +1267,23 @@ mod tests {
             Served::start_with(HashMap::from([("s".to_string(), share_at(share.path()))])).await;
 
         let mut sender = h2_sender(served.addr).await;
-        let request = hyper::Request::get(format!(
-            "https://localhost:{}/shares/s/entries/big.bin",
-            served.addr.port()
-        ))
-        .header("authorization", format!("Bearer {}", served.token))
-        .body(Empty::<bytes::Bytes>::new())
-        .unwrap();
-        let response = sender.send_request(request).await.unwrap();
+        let get = |path: String| {
+            hyper::Request::get(format!("https://localhost:{}{path}", served.addr.port()))
+                .header("authorization", format!("Bearer {}", served.token))
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap()
+        };
+        // Resolve the file's node ID from the share's root, by name.
+        let root = node_id(&mut sender, get("/shares/s/root".to_string())).await;
+        let id = node_id(
+            &mut sender,
+            get(format!("/shares/s/nodes/{root}/children/big.bin")),
+        )
+        .await;
+        let response = sender
+            .send_request(get(format!("/shares/s/nodes/{id}/content")))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
         served.reload_certificate().await;

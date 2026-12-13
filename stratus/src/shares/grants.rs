@@ -422,7 +422,7 @@ mod tests {
         let client = &server.client;
         let bob_lists = || async {
             client
-                .get("/shares/docs/listing")
+                .get("/shares/docs/root")
                 .bearer(&bob)
                 .send()
                 .await
