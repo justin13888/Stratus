@@ -11,10 +11,16 @@ services:
     volumes:
       # Mount your config file to customize the server port
       # The container port mapped above should match the port in config.toml
-      - ./stratus/config.toml:/app/config.toml:ro
-      - ./stratus/cert.pem:/app/cert.pem:ro
-      - ./stratus/key.pem:/app/key.pem:ro
-      - ./stratus/test:/app/test:ro
+      # `z` relabels them for SELinux hosts, where the container could not
+      # read them otherwise; elsewhere it does nothing.
+      - ./stratus/config.toml:/app/config.toml:ro,z
+      - ./stratus/cert.pem:/app/cert.pem:ro,z
+      - ./stratus/key.pem:/app/key.pem:ro,z
+      - ./stratus/test:/app/test:ro,z
+      # The state store (stratus.db and its snapshots). Everything else in the
+      # image is read-only to the server's user, so config.toml's
+      # server.workdir must point here: the example's `workdir = "state"` does.
+      - stratus-state:/app/state
     healthcheck:
       # The image has no shell or HTTP client: the binary probes /health on
       # the address and port config.toml names, over HTTP/2 and TLS.
@@ -25,3 +31,7 @@ services:
       retries: 3
       # To disable healthcheck, use:
       # disable: true
+
+volumes:
+  # Created owned by UID 65532 from the image's /app/state.
+  stratus-state:

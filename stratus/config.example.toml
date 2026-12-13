@@ -15,9 +15,12 @@ port = 8443
 # Server name/identifier (used in the Server response header)
 server_name = "Stratus"
 
-# Directory for server-generated files such as the state database. It does
-# NOT change the process's working directory. Defaults to the current directory.
-# workdir = "/var/lib/stratus"
+# Directory for server-generated files such as the state database, created if
+# missing. It does NOT change the process's working directory, against which a
+# relative path is resolved. Defaults to the current directory. "state" is
+# stratus/state under `cargo run`, and /app/state, the writable volume
+# compose.yaml mounts, in the container.
+workdir = "state"
 
 [tls]
 # Stratus serves HTTP/2 over TLS only: there is no HTTP/1.1 and no plaintext listener.
