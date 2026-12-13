@@ -4,7 +4,7 @@
 //! segments: dot segments, encoded separators, NUL bytes, over-long names,
 //! Unicode normalization and case variants, and the names of a fixture tree
 //! that holds symlinks escaping the share. The property suites live next to
-//! the code they exercise (`shares::tests`, `vfs::local_fs::tests`).
+//! the code they exercise (`shares::tests`).
 //!
 //! Extending for the name policy (#10): add any new rejected or reported
 //! name class to [`ADVERSARIAL_SEGMENTS`], and assert the policy's verdict in
@@ -139,16 +139,6 @@ pub fn encode_uri_path(segments: &[String], spelling: &UriSpelling) -> String {
         }
     }
     out
-}
-
-/// The decoded path the handler receives for `segments`.
-pub fn decoded_path(segments: &[String], spelling: &UriSpelling) -> String {
-    let joined = segments.join("/");
-    if spelling.leading_separator {
-        format!("/{joined}")
-    } else {
-        joined
-    }
 }
 
 /// A share directory beside an outside directory, with symlinks from the
