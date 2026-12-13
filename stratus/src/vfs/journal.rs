@@ -1305,12 +1305,20 @@ mod tests {
                 .is_err()
         );
         drop((failed, read_only));
-        std::fs::remove_file(&target_path).unwrap();
+
+        // The failed commits are held process-wide, so a `settle` in a test
+        // running alongside would discard this one as soon as its file is
+        // removed: none runs until the journal directory refuses the
+        // record's removal, while this holds their lock.
+        {
+            let _no_settle = unfinished();
+            std::fs::remove_file(&target_path).unwrap();
+            set_mode(0o555);
+        }
 
         // The journal directory refuses the record's removal: the failed
         // commit is kept, still holding its file's inode, and another file's
         // settle goes ahead.
-        set_mode(0o555);
         let kept = settle(&other);
         let after = (held(), listed());
         set_mode(0o755);
