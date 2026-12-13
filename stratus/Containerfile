@@ -26,6 +26,9 @@ RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
 RUN cargo build --release
 
+# The runtime image has no shell to create its state directory with.
+RUN mkdir /state
+
 # ----------------------------------------------------
 # Runtime stage
 # ----------------------------------------------------
@@ -35,6 +38,11 @@ RUN cargo build --release
 FROM gcr.io/distroless/cc-debian13:nonroot
 
 COPY --from=builder /app/target/release/stratus /usr/local/bin/stratus
+
+# The one directory the server may write: point server.workdir at it (or a
+# path beneath it) and mount a volume there. An empty named volume takes this
+# directory's owner, so UID 65532 can create the state store in it.
+COPY --from=builder --chown=65532:65532 /state /app/state
 
 # Numeric, so a runtime that refuses to run as root can verify it.
 USER 65532:65532

@@ -114,6 +114,8 @@ podman build -f stratus/Containerfile -t stratus .
 podman compose up
 ```
 
+Compose runs the image with the `stratus/config.toml`, certificate and `stratus/test` folder of the development steps above, read-only. The server's user can write only `/app/state`, where Compose mounts the `stratus-state` volume, so `server.workdir` must lead there: the example config's `workdir = "state"` does, as `/app` is the container's working directory.
+
 The image is distroless and runs as UID/GID 65532 with no capabilities; the binary is its entrypoint, so `podman run IMAGE adopt --dry-run` runs a command.
 
 ## Kubernetes
