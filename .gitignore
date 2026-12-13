@@ -11,6 +11,10 @@ config.toml
 # User database files
 users.toml
 
+# The state store (stratus.db and its snapshots) the example config's
+# `workdir = "state"` creates under `cargo run`
+/stratus/state/
+
 # Temporary directories
 cache/
 test/
