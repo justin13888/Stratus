@@ -33,7 +33,7 @@ use crate::leases::Leases;
 use crate::shares::authz::Access;
 use crate::shares::directory::EntryKind;
 use crate::shares::{LocalShares, ShareRoot, record_share_request};
-use crate::vfs::beneath::{Kind, Trash};
+use crate::vfs::beneath::{Kind, Root, Trash};
 
 /// The most items one page of the trash lists, and how many it lists when
 /// not asked.
@@ -137,9 +137,12 @@ pub struct TrashItem {
     pub id: u64,
     /// The name it had, and is restored under unless another is asked for.
     pub name: String,
-    /// The ID of the directory now indexed where it was deleted from, which
-    /// it is restored into unless another is asked for; absent where nothing
-    /// is indexed there any more (the directory was deleted or moved away).
+    /// The ID of the directory now where it was deleted from, which it is
+    /// restored into unless another is asked for; absent where no directory
+    /// is there any more (it was deleted or moved away), and a restore then
+    /// needs a directory chosen. Both read the filesystem: as of the listing,
+    /// it is present exactly when a restore with no directory chosen would
+    /// not answer `original-location-gone`.
     pub parent: Option<String>,
     /// Whether it is a file or a directory.
     pub kind: EntryKind,
@@ -291,22 +294,50 @@ struct Deleted<'a> {
     deleted_at: i64,
 }
 
-/// The trash item `deleted` of the tree `key`, as the API describes it.
-fn item_in(tx: &Transaction<'_>, key: &str, deleted: Deleted<'_>) -> rusqlite::Result<TrashItem> {
-    let mut names = deleted.original.split(|b| *b == b'/');
-    let name = names.next_back().unwrap_or_default();
-    // The directory indexed where it was deleted from, found without
-    // indexing anything.
-    let mut parent = Some(index::root(tx, key)?);
-    for component in names {
-        parent = match parent {
-            Some(dir) => index::find_child(tx, dir, component)?,
-            None => break,
-        };
+/// The directory of the tree `key` reached by `names` from its root, the one
+/// a trash item was deleted from, where the filesystem holds a directory
+/// there now: its ID, indexing it and the directories leading to it if they
+/// are not yet. `None` where nothing, or no directory, is there.
+///
+/// The trash listing's `parent` and a restore with no directory asked for
+/// both come from here, so an item lists a `parent` exactly when such a
+/// restore finds where it was. The filesystem decides, as everywhere else
+/// an entry is reached by name: the index mints IDs for what is there, it
+/// does not decide what is.
+fn original_dir_in(
+    tx: &Transaction<'_>,
+    key: &str,
+    root: &Root,
+    names: &[Vec<u8>],
+) -> rusqlite::Result<Option<NodeId>> {
+    match root.stat(names) {
+        Ok(meta) if meta.kind == Kind::Directory => {}
+        _ => return Ok(None),
     }
+    let mut dir = index::root(tx, key)?;
+    for component in names {
+        dir = index::child(tx, key, dir, component)?;
+    }
+    Ok(Some(dir))
+}
+
+/// The trash item `deleted` of the tree `key`, as the API describes it.
+fn item_in(
+    tx: &Transaction<'_>,
+    key: &str,
+    root: &Root,
+    deleted: Deleted<'_>,
+) -> rusqlite::Result<TrashItem> {
+    let mut names: Vec<Vec<u8>> = deleted
+        .original
+        .split(|b| *b == b'/')
+        .map(<[u8]>::to_vec)
+        .collect();
+    let name = names.pop().unwrap_or_default();
+    let parent = original_dir_in(tx, key, root, &names)?;
     Ok(TrashItem {
         id: u64::try_from(deleted.item).unwrap_or_default(),
-        name: String::from_utf8_lossy(name).into_owned(),
+        name: String::from_utf8_lossy(&name).into_owned(),
         parent: parent.map(|id| id.to_string()),
         kind: if deleted.is_dir {
             EntryKind::Directory
@@ -403,6 +434,7 @@ impl Share {
             Ok(item_in(
                 tx,
                 &self.key,
+                &root,
                 Deleted {
                     item,
                     original: &original,
@@ -418,6 +450,7 @@ impl Share {
     fn list_trash(&self, cursor: Option<u64>, limit: u32) -> Result<TrashPage, TrashError> {
         let limit = limit.clamp(1, MAX_PAGE);
         let cursor = cursor.map_or(i64::MAX, |c| i64::try_from(c).unwrap_or(i64::MAX));
+        let root = self.open_root()?;
         let mut items = self
             .store
             .transaction(|tx| {
@@ -441,6 +474,7 @@ impl Share {
                         item_in(
                             tx,
                             &self.key,
+                            &root,
                             Deleted {
                                 item,
                                 original: &original,
@@ -509,17 +543,10 @@ impl Share {
             let name = name.unwrap_or_else(|| old_name.clone());
             let (parent, to) = match parent {
                 Some(parent) => (parent, self.directory_in(tx, &root, parent)?),
-                None => {
-                    match root.stat(old_dir) {
-                        Ok(meta) if meta.kind == Kind::Directory => {}
-                        _ => return Err(TrashError::OriginalGone.into()),
-                    }
-                    let mut parent = index::root(tx, &self.key)?;
-                    for component in old_dir {
-                        parent = index::child(tx, &self.key, parent, component)?;
-                    }
-                    (parent, old_dir.to_vec())
-                }
+                None => match original_dir_in(tx, &self.key, &root, old_dir)? {
+                    Some(parent) => (parent, old_dir.to_vec()),
+                    None => return Err(TrashError::OriginalGone.into()),
+                },
             };
             leases
                 .check_change_in(tx, &self.key, holder, (&[], &[parent]))?
@@ -1012,7 +1039,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_an_item_names_its_directory_by_id_while_it_is_indexed() {
+    async fn test_an_item_names_its_directory_by_id_while_it_is_there() {
         let volume = tempfile::tempdir().unwrap();
         let share = adopted_share_at(volume.path());
         std::fs::create_dir_all(share.path.join("d/e")).unwrap();
@@ -1029,7 +1056,7 @@ mod tests {
             (f_item.name.as_str(), f_item.parent.as_deref()),
             ("f.txt", Some(e.as_str()))
         );
-        // Its directory deleted after it, nothing is indexed where it was.
+        // Its directory deleted after it, nothing is where it was.
         server.delete(alice, &d).await.assert_status(StatusCode::OK);
         let listed: Vec<Item> = server.list(alice, "").await.json_at("/items");
         let f_listed = listed.iter().find(|i| i.id == f_item.id).unwrap();
@@ -1042,6 +1069,56 @@ mod tests {
             StatusCode::CONFLICT,
             "urn:stratus:problem:original-location-gone",
         );
+        server.client.assert_conformance();
+    }
+
+    /// Changes made outside the server, which the index has not caught up
+    /// with, move the listing's `parent` and a restore's answer together.
+    #[tokio::test]
+    async fn test_listed_parent_and_restore_agree_after_outside_changes() {
+        let volume = tempfile::tempdir().unwrap();
+        let share = adopted_share_at(volume.path());
+        let files = share.path.clone();
+        std::fs::create_dir_all(files.join("a")).unwrap();
+        std::fs::create_dir_all(files.join("b")).unwrap();
+        std::fs::write(files.join("a/f.txt"), "f").unwrap();
+        std::fs::write(files.join("b/g.txt"), "g").unwrap();
+        let server = server(share, &[("alice", Access::Write)]);
+        let alice = &server.tokens["alice"];
+        let root = server.root(alice).await;
+        let a = server.lookup(alice, &root, "a").await;
+        let b = server.lookup(alice, &root, "b").await;
+        let f = server.lookup(alice, &a, "f.txt").await;
+        let g = server.lookup(alice, &b, "g.txt").await;
+        let f_item: Item = server.delete(alice, &f).await.json();
+        let g_item: Item = server.delete(alice, &g).await.json();
+        assert_eq!(f_item.parent.as_deref(), Some(a.as_str()));
+
+        // `a` removed outside the server, still indexed: no `parent`, and
+        // the restore agrees.
+        std::fs::remove_dir(files.join("a")).unwrap();
+        // `b` deleted through the server, so retired, then made again
+        // outside it, not yet indexed: a `parent`, and the restore agrees.
+        server.delete(alice, &b).await.assert_status(StatusCode::OK);
+        std::fs::create_dir(files.join("b")).unwrap();
+
+        let listed: Vec<Item> = server.list(alice, "").await.json_at("/items");
+        let parent_of = |id| listed.iter().find(|i| i.id == id).unwrap().parent.clone();
+        assert_eq!(parent_of(f_item.id), None);
+        let new_b = parent_of(g_item.id).expect("b is there again");
+        assert_ne!(new_b, b);
+        assert_eq!(server.lookup(alice, &root, "b").await, new_b);
+
+        problem(
+            &server.restore(alice, f_item.id, json!({})).await,
+            StatusCode::CONFLICT,
+            "urn:stratus:problem:original-location-gone",
+        );
+        server
+            .restore(alice, g_item.id, json!({}))
+            .await
+            .assert_status(StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(files.join("b/g.txt")).unwrap(), "g");
         server.client.assert_conformance();
     }
 
