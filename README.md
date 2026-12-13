@@ -19,6 +19,10 @@ Stratus is becoming a self-hosted replacement for Samba:
 - **Plaintext or end-to-end encrypted shares**, chosen per share.
 - **OpenID Connect** for identity.
 
+### Your files outlive the server
+
+Delete the server, its database and everything it keeps on the volume (the `.stratus` folder: write journals and trash), and every current file of a plaintext share is still in its real folder, under its real name, with its contents. Nothing Stratus stores is needed to read your files back; what is lost is the server's own state: sessions, grants, node IDs and the trash. [`stratus/tests/archive_survival.rs`](stratus/tests/archive_survival.rs) checks this: it writes, overwrites a range of, moves, renames and deletes files through the API, kills the server, removes all of its state, and compares every path and SHA-256 in the share folder with a manifest. The same guarantee for end-to-end encrypted shares, given the volume and the share's recovery key, is tracked in [#42](https://github.com/justin13888/Stratus/issues/42).
+
 The sections below describe the current prototype.
 
 ## Features
